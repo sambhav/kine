@@ -10,8 +10,9 @@ If you only supply `postgres://` as the endpoint, kine will attempt to do the fo
 
 ## PostgreSQL upgrades
 
-The watch and range-count queries work with the existing revision log. Deploying
-or rolling back the Kine binary requires no data conversion.
+Point reads, writes, watch polls, and range counts use the existing revision
+log and indexes. Deploying or rolling back the Kine binary requires no data
+conversion.
 
 Migration 3 optionally adds `kine_compaction_candidate_index`. It lets the
 compactor skip newly created keys with no previous revision to remove. The
@@ -46,13 +47,13 @@ Older Kine binaries can use the database with the index installed. To remove
 the index, restore the previous migration setting on every instance, then run
 `DROP INDEX CONCURRENTLY IF EXISTS kine_compaction_candidate_index` in autocommit mode.
 
-## Benchmarking reads
+## PostgreSQL benchmarks
 
-The benchmark compares the generic and PostgreSQL queries on the same 25,000
-keys and 150,000 revisions. It uses a temporary table and rolls back its
-transaction on exit.
+The benchmark compares watch polling, range counts, single-key reads, and
+conditional appends on the same 25,000 keys and 150,000 revisions. It uses a
+temporary table and rolls back its transaction on exit.
 
 ```sh
 KINE_TEST_POSTGRES_DSN="$DATABASE_URL" go test ./pkg/drivers/pgsql \
-  -run TestPostgresRevisionReads -bench BenchmarkPostgresRevisionReads -benchtime=5x
+  -bench BenchmarkPostgresRevisionReads -benchtime=5x
 ```
