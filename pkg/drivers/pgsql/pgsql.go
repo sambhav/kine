@@ -100,29 +100,6 @@ var (
 	createDB = `CREATE DATABASE "%s";`
 )
 
-// Apply the tombstone filter after selecting the newest row so a delete
-// cannot expose an older value. The left join also carries revisions on a miss.
-func singleKeySQL(columns, revisionFilter string) string {
-	return fmt.Sprintf(`
-		SELECT rev.*, kv.*
-		FROM (SELECT (%s) AS current_rev, (%s) AS compact_rev) AS rev
-		LEFT JOIN (
-			SELECT %s FROM kine WHERE name = ? %s ORDER BY id DESC LIMIT 1
-		) AS kv ON kv.deleted = 0 OR ?`, generic.CurrentRevSQL, generic.CompactRevSQL, columns, revisionFilter)
-}
-
-// Scan in revision order so PostgreSQL can stop at the batch limit. The left
-// join returns the current and compact revisions even when no events match.
-func afterSQL(predicate string) string {
-	return fmt.Sprintf(`
-		SELECT rev.*, events.*
-		FROM (SELECT (%s) AS current_rev, (%s) AS compact_rev) AS rev
-		LEFT JOIN (
-			SELECT %s FROM kine WHERE %s ORDER BY id %s
-		) AS events ON TRUE
-		ORDER BY events.id`, generic.CurrentRevSQL, generic.CompactRevSQL, generic.WithOldVal, predicate, query.LimitToken)
-}
-
 // A key is live at the requested revision if its newest row is also its
 // newest live row. Both maxima can be computed in one pass over the range.
 func countSQL(where string, historical bool) string {
@@ -134,8 +111,8 @@ func countSQL(where string, historical bool) string {
 		SELECT %s, COUNT(*)
 		FROM (
 			SELECT name FROM kine %s GROUP BY name
-			HAVING MAX(id) = MAX(id) FILTER (WHERE deleted = 0) OR ?
-		) AS keys`, revisions, where)
+			HAVING MAX(id) = MAX(CASE WHEN deleted = 0 THEN id END) OR ?
+		) AS counted_keys`, revisions, where)
 }
 
 func New(ctx context.Context, wg *sync.WaitGroup, cfg *drivers.Config) (bool, server.Backend, error) {
@@ -219,20 +196,14 @@ func New(ctx context.Context, wg *sync.WaitGroup, cfg *drivers.Config) (bool, se
 	// Preserve the PostgreSQL default if the server does not report a version.
 	_ = dialect.DB.QueryRowContext(ctx, "SELECT version()").Scan(&version)
 	postgres := !strings.Contains(strings.ToLower(version), "cockroachdb")
+	dialect.AfterSingleOldValSQL = query.New(generic.AfterSQL("name = ? AND id > ?"), opts, "AfterSingleOldVal")
+	const keyRange = "WHERE name >= ? AND name < ?"
+	dialect.CountAllCurrentSQL = query.New(countSQL("", false), opts, "CountAllCurrent")
+	dialect.CountCurrentSQL = query.New(countSQL(keyRange, false), opts, "CountCurrent")
+	dialect.CountAllRevisionSQL = query.New(countSQL("WHERE id <= ?", true), opts, "CountAllRevision")
+	dialect.CountRevisionSQL = query.New(countSQL(keyRange+" AND id <= ?", true), opts, "CountRevision")
 	if postgres {
-		dialect.GetSingleSQL = query.New(singleKeySQL(generic.Columns, ""), opts, "GetSingle")
-		dialect.GetSingleValSQL = query.New(singleKeySQL(generic.WithVal, ""), opts, "GetSingleVal")
-		dialect.ListRevisionStartSQL = query.New(singleKeySQL(generic.Columns, "AND id <= ?"), opts, "ListRevisionStart")
-		dialect.ListRevisionStartValSQL = query.New(singleKeySQL(generic.WithVal, "AND id <= ?"), opts, "ListRevisionStartVal")
 		dialect.InsertReturningSQL = query.New(insertReturningSQL, opts, "InsertReturning")
-		dialect.AfterAllOldValSQL = query.New(afterSQL("id > ?"), opts, "AfterAllOldVal")
-		dialect.AfterSingleOldValSQL = query.New(afterSQL("name = ? AND id > ?"), opts, "AfterSingleOldVal")
-		dialect.AfterOldValSQL = query.New(afterSQL("name >= ? AND name < ? AND id > ?"), opts, "AfterOldVal")
-		const keyRange = "WHERE name >= ? AND name < ?"
-		dialect.CountAllCurrentSQL = query.New(countSQL("", false), opts, "CountAllCurrent")
-		dialect.CountCurrentSQL = query.New(countSQL(keyRange, false), opts, "CountCurrent")
-		dialect.CountAllRevisionSQL = query.New(countSQL("WHERE id <= ?", true), opts, "CountAllRevision")
-		dialect.CountRevisionSQL = query.New(countSQL(keyRange+" AND id <= ?", true), opts, "CountRevision")
 	}
 	if err := setup(dialect.DB, postgres); err != nil {
 		return false, nil, err

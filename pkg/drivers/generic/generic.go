@@ -59,9 +59,30 @@ var (
 	allValSQL  = fmt.Sprintf(ListFmt, AnyNameSQL, CurrentRevSQL, CompactRevSQL, WithVal, Nulls(WithVal))
 	listSQL    = fmt.Sprintf(ListFmt, BetweenNameSQL, CurrentRevSQL, CompactRevSQL, Columns, Nulls(Columns))
 	listValSQL = fmt.Sprintf(ListFmt, BetweenNameSQL, CurrentRevSQL, CompactRevSQL, WithVal, Nulls(WithVal))
-	getSQL     = fmt.Sprintf(ListFmt, EqualsNameSQL, CurrentRevSQL, CompactRevSQL, Columns, Nulls(Columns))
-	getValSQL  = fmt.Sprintf(ListFmt, EqualsNameSQL, CurrentRevSQL, CompactRevSQL, WithVal, Nulls(WithVal))
 )
+
+// Apply the tombstone filter after selecting the newest row so a delete
+// cannot expose an older value. The left join also carries revisions on a miss.
+func singleKeySQL(columns, revisionFilter string) string {
+	return fmt.Sprintf(`
+		SELECT rev.*, kv.*
+		FROM (SELECT (%s) AS current_rev, (%s) AS compact_rev) AS rev
+		LEFT JOIN (
+			SELECT %s FROM kine WHERE name = ? %s ORDER BY id DESC LIMIT 1
+		) AS kv ON kv.deleted = 0 OR ?`, CurrentRevSQL, CompactRevSQL, columns, revisionFilter)
+}
+
+// AfterSQL scans in revision order so the database can stop at the batch limit. The left
+// join returns the current and compact revisions even when no events match.
+func AfterSQL(predicate string) string {
+	return fmt.Sprintf(`
+		SELECT rev.*, events.*
+		FROM (SELECT (%s) AS current_rev, (%s) AS compact_rev) AS rev
+		LEFT JOIN (
+			SELECT %s FROM kine WHERE %s ORDER BY id %s
+		) AS events ON TRUE
+		ORDER BY events.id`, CurrentRevSQL, CompactRevSQL, WithOldVal, predicate, query.LimitToken)
+}
 
 type ErrRetry func(error) bool
 type TranslateErr func(error) error
@@ -203,8 +224,8 @@ func OpenDB(ctx context.Context, wg *sync.WaitGroup, driverName string, connecto
 		AllCurrentValSQL:        query.New(fmt.Sprintf(allValSQL, ""), opts, "AllCurrentVal"),
 		ListCurrentSQL:          query.New(fmt.Sprintf(listSQL, ""), opts, "ListCurrent"),
 		ListCurrentValSQL:       query.New(fmt.Sprintf(listValSQL, ""), opts, "ListCurrentVal"),
-		ListRevisionStartSQL:    query.New(fmt.Sprintf(getSQL, "AND id <= ?"), opts, "ListRevisionStart"),
-		ListRevisionStartValSQL: query.New(fmt.Sprintf(getValSQL, "AND id <= ?"), opts, "ListRevisionStartVal"),
+		ListRevisionStartSQL:    query.New(singleKeySQL(Columns, "AND id <= ?"), opts, "ListRevisionStart"),
+		ListRevisionStartValSQL: query.New(singleKeySQL(WithVal, "AND id <= ?"), opts, "ListRevisionStartVal"),
 		GetRevisionAfterSQL:     query.New(fmt.Sprintf(listSQL, "AND id <= ?"), opts, "GetRevisionAfter"),
 		GetRevisionAfterValSQL:  query.New(fmt.Sprintf(listValSQL, "AND id <= ?"), opts, "GetRevisionAfterVal"),
 		CurrentRevSQL:           query.New(CurrentRevSQL, opts, "CurrentRev"),
@@ -212,23 +233,8 @@ func OpenDB(ctx context.Context, wg *sync.WaitGroup, driverName string, connecto
 		InsertSQL:               query.New(insert, opts, "Insert"),
 		InsertReturningSQL:      query.New(insert+" RETURNING id", opts, "InsertReturning"),
 
-		GetSingleSQL: query.New(fmt.Sprintf(`
-			WITH
-			ikv AS (%s),
-			ckv AS (SELECT * FROM (%s) AS current_rev, (%s) AS compact_rev),
-			mkv AS (SELECT %s FROM kine WHERE id = (SELECT * FROM ikv) AND (deleted = 0 OR ?)),
-			fkv AS (SELECT * FROM mkv UNION ALL SELECT %s WHERE NOT EXISTS (SELECT * FROM mkv))
-			SELECT * FROM ckv, fkv`,
-			fmt.Sprintf(EqualsNameSQL, ""), CurrentRevSQL, CompactRevSQL, Columns, Nulls(Columns)), opts, "GetSingle"),
-
-		GetSingleValSQL: query.New(fmt.Sprintf(`
-			WITH
-			ikv AS (%s),
-			ckv AS (SELECT * FROM (%s) AS current_rev, (%s) AS compact_rev),
-			mkv AS (SELECT %s FROM kine WHERE id = (SELECT * FROM ikv) AND (deleted = 0 OR ?)),
-			fkv AS (SELECT * FROM mkv UNION ALL SELECT %s WHERE NOT EXISTS (SELECT * FROM mkv))
-			SELECT * FROM ckv, fkv`,
-			fmt.Sprintf(EqualsNameSQL, ""), CurrentRevSQL, CompactRevSQL, WithVal, Nulls(WithVal)), opts, "GetSingleVal"),
+		GetSingleSQL:    query.New(singleKeySQL(Columns, ""), opts, "GetSingle"),
+		GetSingleValSQL: query.New(singleKeySQL(WithVal, ""), opts, "GetSingleVal"),
 
 		CountAllCurrentSQL: query.New(fmt.Sprintf(`
 			SELECT (%s), COUNT(id)
@@ -258,21 +264,8 @@ func OpenDB(ctx context.Context, wg *sync.WaitGroup, driverName string, connecto
 			WHERE (deleted = 0 OR ?)`,
 			CurrentRevSQL, CompactRevSQL, fmt.Sprintf(BetweenNameSQL, "AND id <= ?")), opts, "CountRevision"),
 
-		AfterOldValSQL: query.New(fmt.Sprintf(`
-			WITH
-			ckv AS (SELECT * FROM (%s) AS current_rev, (%s) AS compact_rev),
-			mkv AS (SELECT %s FROM kine WHERE name >= ? AND name < ? AND id > ?),
-			fkv AS (SELECT * FROM mkv UNION ALL SELECT %s WHERE NOT EXISTS (SELECT * FROM mkv))
-			SELECT * FROM ckv, fkv ORDER BY id ASC`,
-			CurrentRevSQL, CompactRevSQL, WithOldVal, Nulls(WithOldVal)), opts, "AfterOldVal"),
-
-		AfterAllOldValSQL: query.New(fmt.Sprintf(`
-			WITH
-			ckv AS (SELECT * FROM (%s) AS current_rev, (%s) AS compact_rev),
-			mkv AS (SELECT %s FROM kine WHERE id > ?),
-			fkv AS (SELECT * FROM mkv UNION ALL SELECT %s WHERE NOT EXISTS (SELECT * FROM mkv))
-			SELECT * FROM ckv, fkv ORDER BY id ASC`,
-			CurrentRevSQL, CompactRevSQL, WithOldVal, Nulls(WithOldVal)), opts, "AfterAllOldVal"),
+		AfterOldValSQL:    query.New(AfterSQL("name >= ? AND name < ? AND id > ?"), opts, "AfterOldVal"),
+		AfterAllOldValSQL: query.New(AfterSQL("id > ?"), opts, "AfterAllOldVal"),
 
 		AfterSingleOldValSQL: query.New(fmt.Sprintf(`
 			WITH

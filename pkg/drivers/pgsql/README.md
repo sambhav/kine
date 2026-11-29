@@ -10,7 +10,7 @@ If you only supply `postgres://` as the endpoint, kine will attempt to do the fo
 
 ## Benchmarking reads
 
-The benchmark compares generic and PostgreSQL watch polls and range counts on 25,000
+The benchmark measures shared watch polling and compares the generic and PostgreSQL range counts on 25,000
 keys and 150,000 revisions. It uses a temporary table and rolls back its
 transaction on exit.
 

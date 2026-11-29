@@ -4,7 +4,6 @@ import (
 	"context"
 	"database/sql"
 	"os"
-	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -15,7 +14,6 @@ import (
 	"github.com/k3s-io/kine/pkg/drivers/generic"
 	"github.com/k3s-io/kine/pkg/logstructured/sqllog"
 	"github.com/k3s-io/kine/pkg/query"
-	"github.com/k3s-io/kine/pkg/server"
 )
 
 var postgresTestOptions = query.Options{
@@ -64,7 +62,7 @@ func postgresReadFixture(t testing.TB) (*sql.Tx, *generic.Generic) {
 }
 
 func TestPostgresRevisionReads(t *testing.T) {
-	tx, baseline := postgresReadFixture(t)
+	tx, dialect := postgresReadFixture(t)
 	_, err := tx.Exec(`INSERT INTO kine(id,name,created,deleted,create_revision,prev_revision,lease,value,old_value) VALUES
 		(1,'compact_rev_key',1,0,0,2,0,NULL,NULL), (2,'a',1,0,0,0,0,'one',NULL),
 		(3,'a',0,1,2,2,0,NULL,'one'), (4,'b',1,0,0,0,0,'two',NULL), (5,'a',1,0,0,3,0,'three',NULL)`)
@@ -72,33 +70,42 @@ func TestPostgresRevisionReads(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, tc := range []struct {
-		generic         *query.Named
-		columns, filter string
-		args            []any
-		withValue       bool
+		stmt      *query.Named
+		args      []any
+		withValue bool
+		revision  int64
+		value     string
+		deleted   bool
 	}{
-		{baseline.GetSingleValSQL, generic.WithVal, "", []any{"a", false}, true},
-		{baseline.GetSingleValSQL, generic.WithVal, "", []any{"absent", false}, true},
-		{baseline.ListRevisionStartValSQL, generic.WithVal, "AND id <= ?", []any{"a", 2, false}, true},
-		{baseline.ListRevisionStartValSQL, generic.WithVal, "AND id <= ?", []any{"a", 3, false}, true},
-		{baseline.ListRevisionStartSQL, generic.Columns, "AND id <= ?", []any{"a", 4, true}, false},
+		{dialect.GetSingleValSQL, []any{"a", false}, true, 5, "three", false},
+		{dialect.GetSingleValSQL, []any{"absent", false}, true, 0, "", false},
+		{dialect.ListRevisionStartValSQL, []any{"a", 2, false}, true, 2, "one", false},
+		{dialect.ListRevisionStartValSQL, []any{"a", 3, false}, true, 0, "", false},
+		{dialect.ListRevisionStartSQL, []any{"a", 4, true}, false, 3, "", true},
 	} {
-		read := func(q *query.Named) (server.EventBatch, int64) {
-			t.Helper()
-			rows, err := tx.Query(q.Query, tc.args...)
-			if err != nil {
-				t.Fatal(err)
-			}
-			events, compact, err := sqllog.RowsToEvents(rows, tc.withValue, false)
-			if err != nil {
-				t.Fatal(err)
-			}
-			return events, compact
+		rows, err := tx.Query(tc.stmt.Query, tc.args...)
+		if err != nil {
+			t.Fatal(err)
 		}
-		want, wantCompact := read(tc.generic)
-		got, compact := read(query.New(singleKeySQL(tc.columns, tc.filter), postgresTestOptions, "GetSingle"))
-		if compact != wantCompact || !reflect.DeepEqual(got, want) {
-			t.Fatalf("point read %v: got %+v at compact %d, want %+v at %d", tc.args, got, compact, want, wantCompact)
+		batch, compact, err := sqllog.RowsToEvents(rows, tc.withValue, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if batch.CurrentRev != 5 || compact != 2 {
+			t.Fatalf("point read %v: got head/compact %d/%d", tc.args, batch.CurrentRev, compact)
+		}
+		if tc.revision == 0 {
+			if len(batch.Events) != 0 {
+				t.Fatalf("point read %v: expected an empty result, got %v", tc.args, batch.Events)
+			}
+			continue
+		}
+		if len(batch.Events) != 1 {
+			t.Fatalf("point read %v: got %d events", tc.args, len(batch.Events))
+		}
+		event := batch.Events[0]
+		if event.KV.ModRevision != tc.revision || string(event.KV.Value) != tc.value || event.Delete != tc.deleted {
+			t.Fatalf("point read %v: got revision %d value %q deleted %t", tc.args, event.KV.ModRevision, event.KV.Value, event.Delete)
 		}
 	}
 	count := query.New(countSQL("WHERE name >= ? AND name < ? AND id <= ?", true), postgresTestOptions, "CountRevision")
@@ -124,7 +131,7 @@ func TestPostgresRevisionReads(t *testing.T) {
 		{"name = ? AND id > ?", []any{"a", 2}, 0, []int64{3, 5}},
 		{"name >= ? AND name < ? AND id > ?", []any{"a", "c", 3}, 1, []int64{4}},
 	} {
-		q := query.New(afterSQL(tc.predicate), postgresTestOptions, "After").WithLimit(tc.limit)
+		q := query.New(generic.AfterSQL(tc.predicate), postgresTestOptions, "After").WithLimit(tc.limit)
 		rows, err := tx.Query(q.Query, tc.args...)
 		if err != nil {
 			t.Fatal(err)
@@ -178,29 +185,26 @@ func BenchmarkPostgresRevisionReads(b *testing.B) {
 	if _, err := tx.Exec(`ANALYZE kine`); err != nil {
 		b.Fatal(err)
 	}
-	// The generic dialect supplies the watch and count queries used by PostgreSQL
-	// before the overrides. Measure both against the same table and indexes.
-	for _, variant := range []struct {
-		name         string
-		after, count *query.Named
-	}{
-		{"Generic", baseline.AfterAllOldValSQL, baseline.CountCurrentSQL},
-		{"Postgres", query.New(afterSQL("id > ?"), postgresTestOptions, "After"),
-			query.New(countSQL("WHERE name >= ? AND name < ?", false), postgresTestOptions, "CountCurrent")},
-	} {
-		b.Run("WatchBacklog500/"+variant.name, func(b *testing.B) {
-			q := variant.after.WithLimit(500)
-			for b.Loop() {
-				rows, err := tx.Query(q.Query, 1)
-				if err != nil {
-					b.Fatal(err)
-				}
-				batch, _, err := sqllog.RowsToEvents(rows, true, true)
-				if err != nil || len(batch.Events) != 500 {
-					b.Fatalf("read %d events: %v", len(batch.Events), err)
-				}
+	b.Run("WatchBacklog500", func(b *testing.B) {
+		q := baseline.AfterAllOldValSQL.WithLimit(500)
+		for b.Loop() {
+			rows, err := tx.Query(q.Query, 1)
+			if err != nil {
+				b.Fatal(err)
 			}
-		})
+			batch, _, err := sqllog.RowsToEvents(rows, true, true)
+			if err != nil || len(batch.Events) != 500 {
+				b.Fatalf("read %d events: %v", len(batch.Events), err)
+			}
+		}
+	})
+	for _, variant := range []struct {
+		name  string
+		count *query.Named
+	}{
+		{"Generic", baseline.CountCurrentSQL},
+		{"Postgres", query.New(countSQL("WHERE name >= ? AND name < ?", false), postgresTestOptions, "CountCurrent")},
+	} {
 		b.Run("CountRange/"+variant.name, func(b *testing.B) {
 			for b.Loop() {
 				var head, count int64

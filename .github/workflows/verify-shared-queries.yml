@@ -1,0 +1,79 @@
+name: Verify PR 857 shared queries
+on:
+  push:
+    branches: [check/pr857-shared-queries]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Check formatting
+        run: gofmt -d pkg/drivers/generic/generic.go pkg/drivers/pgsql/{pgsql.go,pgsql_test.go} pkg/server/{put.go,put_retry_test.go}
+      - name: Unit tests
+        run: go test ./...
+      - name: Build Kubernetes storage and PostgreSQL tests
+        run: |
+          source scripts/test-helpers
+          build-apiserver-tests
+          go test -c -o bin/pgsql-driver-check ./pkg/drivers/pgsql
+          ls -lh bin
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tests
+          path: bin
+          retention-days: 2
+  storage:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        engine: [postgres, sqlite, mysql, mariadb, cockroach]
+    env:
+      ENGINE: ${{ matrix.engine }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: tests
+          path: bin
+      - name: Start disposable backend
+        run: |
+          pass=$(openssl rand -hex 14)
+          echo "::add-mask::$pass"
+          case "$ENGINE" in
+            postgres)
+              docker run -d --name db -p 127.0.0.1:55432:5432 -e POSTGRES_PASSWORD="$pass" postgres:17
+              until docker exec db pg_isready -U postgres >/dev/null 2>&1; do sleep 1; done
+              ep="postgres://postgres:$pass@127.0.0.1:55432/postgres?sslmode=disable"
+              ;;
+            mysql|mariadb)
+              if [[ $ENGINE == mysql ]]; then img=mysql:8.4; client=mysql; else img=mariadb:11.4; client=mariadb; fi
+              docker run -d --name db -p 127.0.0.1:33306:3306 -e MYSQL_ROOT_PASSWORD="$pass" -e MYSQL_ROOT_HOST=% "$img"
+              until docker exec db "$client" -h127.0.0.1 -uroot -p"$pass" -e 'SELECT 1' >/dev/null 2>&1; do sleep 1; done
+              ep="mysql://root:$pass@tcp(127.0.0.1:33306)/test"
+              ;;
+            cockroach)
+              docker run -d --name db -p 127.0.0.1:26257:26257 cockroachdb/cockroach:v25.4.0 start-single-node --insecure
+              until docker exec db cockroach sql --insecure -e 'SELECT 1' >/dev/null 2>&1; do sleep 1; done
+              ep="postgres://root@127.0.0.1:26257/postgres?sslmode=disable&serial_normalization=sql_sequence"
+              ;;
+            sqlite) ep="sqlite://";;
+          esac
+          echo "KINE_ENDPOINT=$ep" >> "$GITHUB_ENV"
+          chmod +x bin/*
+      - name: PostgreSQL regression and query fixture
+        if: matrix.engine == 'postgres'
+        run: |
+          KINE_TEST_POSTGRES_DSN="$KINE_ENDPOINT" ./bin/postgres-gap-test -test.run '^TestPostgresCreateAtFilledRevision$' -test.timeout 2m
+          KINE_TEST_POSTGRES_DSN="$KINE_ENDPOINT" ./bin/pgsql-driver-check -test.run '^TestPostgres(RevisionReads|AppendAfterNullCreateRevision)$' -test.timeout 2m
+      - name: Kubernetes etcd3 storage suite
+        run: ./bin/etcd3.test -test.failfast -test.count 1 -test.parallel 1 -test.timeout 15m > /tmp/storage.log 2>&1 || { tail -100 /tmp/storage.log; exit 1; }
