@@ -75,6 +75,21 @@ var (
 	listSQL    = fmt.Sprintf(listFmt, distinctNameSQL, generic.CurrentRevSQL, generic.CompactRevSQL, generic.Columns, query.LimitToken, generic.Nulls(generic.Columns))
 	listValSQL = fmt.Sprintf(listFmt, distinctNameSQL, generic.CurrentRevSQL, generic.CompactRevSQL, generic.WithVal, query.LimitToken, generic.Nulls(generic.WithVal))
 
+	// A key exists if its latest revision is not a delete, which is the case if the
+	// highest revision of the key is also its highest non-deleted revision. This
+	// requires only a single pass over the revisions of the keys being counted,
+	// instead of joining each key's latest revision back to the table to check if it
+	// was deleted. The pass can be satisfied entirely from kine_list_query_index.
+	countFmt = `
+		SELECT %s, COUNT(*)
+		FROM (
+			SELECT 1 FROM kine %s
+			GROUP BY name
+			HAVING (MAX(id) = MAX(id) FILTER (WHERE deleted = 0) OR ?)
+		) AS ckv`
+	countRevs        = fmt.Sprintf("(%s)", generic.CurrentRevSQL)
+	countCompactRevs = fmt.Sprintf("(%s), (%s)", generic.CurrentRevSQL, generic.CompactRevSQL)
+
 	schemaMigrations = []string{
 		`ALTER TABLE kine ALTER COLUMN id SET DATA TYPE BIGINT, ALTER COLUMN create_revision SET DATA TYPE BIGINT, ALTER COLUMN prev_revision SET DATA TYPE BIGINT; ALTER SEQUENCE kine_id_seq AS BIGINT`,
 		// It is important to set the collation to "C" to ensure that LIKE and COMPARISON
@@ -131,6 +146,10 @@ func New(ctx context.Context, wg *sync.WaitGroup, cfg *drivers.Config) (bool, se
 	dialect.ListCurrentValSQL = query.New(fmt.Sprintf(listValSQL, ""), opts, "ListCurrentVal")
 	dialect.GetRevisionAfterSQL = query.New(fmt.Sprintf(listSQL, "AND id <= ?"), opts, "GetRevisionAfter")
 	dialect.GetRevisionAfterValSQL = query.New(fmt.Sprintf(listValSQL, "AND id <= ?"), opts, "GetRevisionAfterVal")
+	dialect.CountCurrentSQL = query.New(fmt.Sprintf(countFmt, countRevs, "WHERE name >= ? AND name < ?"), opts, "CountCurrent")
+	dialect.CountAllCurrentSQL = query.New(fmt.Sprintf(countFmt, countRevs, ""), opts, "CountAllCurrent")
+	dialect.CountRevisionSQL = query.New(fmt.Sprintf(countFmt, countCompactRevs, "WHERE name >= ? AND name < ? AND id <= ?"), opts, "CountRevision")
+	dialect.CountAllRevisionSQL = query.New(fmt.Sprintf(countFmt, countCompactRevs, "WHERE id <= ?"), opts, "CountAllRevision")
 	dialect.FillRetryDuration = time.Millisecond + 5
 	dialect.InsertRetry = func(err error) bool {
 		if err, ok := err.(*pgconn.PgError); ok && err.Code == pgerrcode.UniqueViolation && err.ConstraintName == "kine_pkey" {
