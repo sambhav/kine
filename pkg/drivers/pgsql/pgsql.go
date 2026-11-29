@@ -244,7 +244,11 @@ func retrySchemaSetup(err error) bool {
 	if pgErr.Code == pgerrcode.DeadlockDetected {
 		return true
 	}
-	// Concurrent CREATE IF NOT EXISTS can race the first catalog insert.
+	// Concurrent CREATE IF NOT EXISTS can report that the relation appeared
+	// during creation, or collide while inserting its first catalog records.
+	if pgErr.Code == pgerrcode.DuplicateTable {
+		return true
+	}
 	return pgErr.Code == pgerrcode.UniqueViolation && pgErr.SchemaName == "pg_catalog" &&
 		(pgErr.ConstraintName == "pg_type_typname_nsp_index" || pgErr.ConstraintName == "pg_class_relname_nsp_index")
 }
