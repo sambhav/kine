@@ -136,5 +136,7 @@ if __name__ == "__main__":
             time.sleep(2)
     try:
         measure(engine, db)
+        from schema_writes import compare_writes_and_indexes
+        compare_writes_and_indexes(db, engine, QUERIES)
     finally:
         db.close()
