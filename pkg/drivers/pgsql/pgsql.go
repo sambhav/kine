@@ -241,7 +241,12 @@ func New(ctx context.Context, wg *sync.WaitGroup, cfg *drivers.Config) (bool, se
 		return false, nil, err
 	}
 
-	return true, logstructured.New(sqllog.New(dialect, wg, cfg)), nil
+	log := sqllog.New(dialect, wg, cfg)
+	backend := logstructured.New(log)
+	if postgres {
+		return true, &postgresBackend{LogStructured: backend, log: log}, nil
+	}
+	return true, backend, nil
 }
 
 func setup(ctx context.Context, db *sql.DB, postgres bool) error {
