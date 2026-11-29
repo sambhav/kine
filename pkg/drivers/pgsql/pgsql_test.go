@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"os"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -14,9 +15,16 @@ import (
 	"github.com/k3s-io/kine/pkg/drivers/generic"
 	"github.com/k3s-io/kine/pkg/logstructured/sqllog"
 	"github.com/k3s-io/kine/pkg/query"
+	"github.com/k3s-io/kine/pkg/server"
 )
 
-var postgresTestOptions = query.Options{ParamCharacter: "$", Numbered: true, IntegerType: "INTEGER"}
+var postgresTestOptions = query.Options{
+	ParamCharacter:     "$",
+	Numbered:           true,
+	IntegerType:        "INTEGER",
+	ConflictPost:       "ON CONFLICT DO NOTHING",
+	InsertConflictPost: insertConflictClause,
+}
 
 // A temporary table shadows any existing Kine log on this connection.
 func postgresReadFixture(t testing.TB) (*sql.Tx, *generic.Generic) {
@@ -56,12 +64,42 @@ func postgresReadFixture(t testing.TB) (*sql.Tx, *generic.Generic) {
 }
 
 func TestPostgresRevisionReads(t *testing.T) {
-	tx, _ := postgresReadFixture(t)
+	tx, baseline := postgresReadFixture(t)
 	_, err := tx.Exec(`INSERT INTO kine(id,name,created,deleted,create_revision,prev_revision,lease,value,old_value) VALUES
 		(1,'compact_rev_key',1,0,0,2,0,NULL,NULL), (2,'a',1,0,0,0,0,'one',NULL),
 		(3,'a',0,1,2,2,0,NULL,'one'), (4,'b',1,0,0,0,0,'two',NULL), (5,'a',1,0,0,3,0,'three',NULL)`)
 	if err != nil {
 		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		generic         *query.Named
+		columns, filter string
+		args            []any
+		withValue       bool
+	}{
+		{baseline.GetSingleValSQL, generic.WithVal, "", []any{"a", false}, true},
+		{baseline.GetSingleValSQL, generic.WithVal, "", []any{"absent", false}, true},
+		{baseline.ListRevisionStartValSQL, generic.WithVal, "AND id <= ?", []any{"a", 2, false}, true},
+		{baseline.ListRevisionStartValSQL, generic.WithVal, "AND id <= ?", []any{"a", 3, false}, true},
+		{baseline.ListRevisionStartSQL, generic.Columns, "AND id <= ?", []any{"a", 4, true}, false},
+	} {
+		read := func(q *query.Named) (server.EventBatch, int64) {
+			t.Helper()
+			rows, err := tx.Query(q.Query, tc.args...)
+			if err != nil {
+				t.Fatal(err)
+			}
+			events, compact, err := sqllog.RowsToEvents(rows, tc.withValue, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return events, compact
+		}
+		want, wantCompact := read(tc.generic)
+		got, compact := read(query.New(singleKeySQL(tc.columns, tc.filter), postgresTestOptions, "GetSingle"))
+		if compact != wantCompact || !reflect.DeepEqual(got, want) {
+			t.Fatalf("point read %v: got %+v at compact %d, want %+v at %d", tc.args, got, compact, want, wantCompact)
+		}
 	}
 	count := query.New(countSQL("WHERE name >= ? AND name < ? AND id <= ?", true), postgresTestOptions, "CountRevision")
 	for _, tc := range []struct {
@@ -102,6 +140,28 @@ func TestPostgresRevisionReads(t *testing.T) {
 		if !slices.Equal(ids, tc.want) || batch.CurrentRev != 5 || compact != 2 {
 			t.Fatalf("%s %v: revisions %d/%d, events %v, want %v", tc.predicate, tc.args, batch.CurrentRev, compact, ids, tc.want)
 		}
+	}
+}
+
+func TestPostgresAppendAfterNullCreateRevision(t *testing.T) {
+	tx, _ := postgresReadFixture(t)
+	var first, next int64
+	if err := tx.QueryRow(`INSERT INTO kine(name, created, deleted, create_revision, prev_revision, value)
+		VALUES ('key', 1, 0, NULL, 0, 'old') RETURNING id`).Scan(&first); err != nil {
+		t.Fatal(err)
+	}
+	q := query.New(insertReturningSQL, postgresTestOptions, "InsertReturning")
+	if err := tx.QueryRow(q.Query, 0, first, "key", 0, 0, first, 0, []byte("new"), "key", first).Scan(&next); err != nil {
+		t.Fatal(err)
+	}
+	var create, prev int64
+	var oldValue []byte
+	if err := tx.QueryRow("SELECT create_revision, prev_revision, old_value FROM kine WHERE id = $1", next).
+		Scan(&create, &prev, &oldValue); err != nil {
+		t.Fatal(err)
+	}
+	if create != first || prev != first || string(oldValue) != "old" {
+		t.Fatalf("append after revision %d: create=%d prev=%d old_value=%q", first, create, prev, oldValue)
 	}
 }
 

@@ -29,7 +29,23 @@ import (
 )
 
 const (
-	defaultDSN = "postgres://postgres:postgres@localhost/"
+	defaultDSN           = "postgres://postgres:postgres@localhost/"
+	insertConflictClause = "ON CONFLICT (name, prev_revision) DO NOTHING"
+
+	// The newest row supplies both the compare revision and the previous value.
+	// The unique (name, prev_revision) index still arbitrates concurrent writers.
+	insertReturningSQL = `
+		WITH op AS (SELECT CAST(? AS INTEGER) AS bits, CAST(? AS BIGINT) AS previous_id)
+		INSERT INTO kine(name, created, deleted, create_revision, prev_revision, lease, value, old_value)
+		SELECT ?, ?, ?,
+			CASE WHEN latest.deleted = 0 THEN COALESCE(NULLIF(latest.create_revision, 0), op.previous_id) ELSE 0 END,
+			?, ?, ?, CASE WHEN latest.deleted = 0 THEN latest.value END
+		FROM op LEFT JOIN (
+			SELECT id, deleted, create_revision, value FROM kine WHERE name = ? ORDER BY id DESC LIMIT 1
+		) AS latest ON TRUE
+		WHERE COALESCE(latest.id, 0) = ?
+		  AND CASE WHEN COALESCE(latest.deleted, 1) = 1 THEN op.bits = 2 ELSE op.bits < 2 END
+		` + insertConflictClause + ` RETURNING id`
 )
 
 var (
@@ -84,6 +100,17 @@ var (
 	createDB = `CREATE DATABASE "%s";`
 )
 
+// Apply the tombstone filter after selecting the newest row so a delete
+// cannot expose an older value. The left join also carries revisions on a miss.
+func singleKeySQL(columns, revisionFilter string) string {
+	return fmt.Sprintf(`
+		SELECT rev.*, kv.*
+		FROM (SELECT (%s) AS current_rev, (%s) AS compact_rev) AS rev
+		LEFT JOIN (
+			SELECT %s FROM kine WHERE name = ? %s ORDER BY id DESC LIMIT 1
+		) AS kv ON kv.deleted = 0 OR ?`, generic.CurrentRevSQL, generic.CompactRevSQL, columns, revisionFilter)
+}
+
 // Scan in revision order so PostgreSQL can stop at the batch limit. The left
 // join returns the current and compact revisions even when no events match.
 func afterSQL(predicate string) string {
@@ -127,7 +154,7 @@ func New(ctx context.Context, wg *sync.WaitGroup, cfg *drivers.Config) (bool, se
 		Numbered:           true,
 		IntegerType:        "INTEGER",
 		ConflictPost:       "ON CONFLICT DO NOTHING",
-		InsertConflictPost: "ON CONFLICT (name, prev_revision) DO NOTHING",
+		InsertConflictPost: insertConflictClause,
 	}
 	dialect, err := generic.OpenDB(ctx, wg, "pgx", connector, cfg.ConnectionPoolConfig, opts, cfg.MetricsRegisterer)
 	if err != nil {
@@ -193,6 +220,11 @@ func New(ctx context.Context, wg *sync.WaitGroup, cfg *drivers.Config) (bool, se
 	_ = dialect.DB.QueryRowContext(ctx, "SELECT version()").Scan(&version)
 	postgres := !strings.Contains(strings.ToLower(version), "cockroachdb")
 	if postgres {
+		dialect.GetSingleSQL = query.New(singleKeySQL(generic.Columns, ""), opts, "GetSingle")
+		dialect.GetSingleValSQL = query.New(singleKeySQL(generic.WithVal, ""), opts, "GetSingleVal")
+		dialect.ListRevisionStartSQL = query.New(singleKeySQL(generic.Columns, "AND id <= ?"), opts, "ListRevisionStart")
+		dialect.ListRevisionStartValSQL = query.New(singleKeySQL(generic.WithVal, "AND id <= ?"), opts, "ListRevisionStartVal")
+		dialect.InsertReturningSQL = query.New(insertReturningSQL, opts, "InsertReturning")
 		dialect.AfterAllOldValSQL = query.New(afterSQL("id > ?"), opts, "AfterAllOldVal")
 		dialect.AfterSingleOldValSQL = query.New(afterSQL("name = ? AND id > ?"), opts, "AfterSingleOldVal")
 		dialect.AfterOldValSQL = query.New(afterSQL("name >= ? AND name < ? AND id > ?"), opts, "AfterOldVal")
@@ -206,7 +238,12 @@ func New(ctx context.Context, wg *sync.WaitGroup, cfg *drivers.Config) (bool, se
 		return false, nil, err
 	}
 
-	return true, logstructured.New(sqllog.New(dialect, wg, cfg)), nil
+	log := sqllog.New(dialect, wg, cfg)
+	backend := logstructured.New(log)
+	if postgres {
+		return true, &postgresBackend{LogStructured: backend, log: log}, nil
+	}
+	return true, backend, nil
 }
 
 func setup(db *sql.DB, collationSupported bool) error {
