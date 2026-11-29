@@ -46,6 +46,10 @@ var (
 	schemaMigrations = []string{
 		``,
 		`PRAGMA writable_schema=ON; UPDATE sqlite_schema SET sql = 'CREATE TABLE kine (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, created INTEGER, deleted INTEGER, create_revision INTEGER, prev_revision INTEGER, lease INTEGER, value BLOB, old_value BLOB)' WHERE type='table' AND name == 'kine' AND tbl_name = 'kine'; PRAGMA writable_schema=RESET`,
+		// Creating empty migrations to ensure that postgresql and sqlite migrations match up
+		// with each other for a given value of KINE_SCHEMA_MIGRATION env var
+		``,
+		``,
 	}
 )
 

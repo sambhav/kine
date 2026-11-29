@@ -43,14 +43,11 @@ var (
 				create_revision BIGINT,
 				prev_revision BIGINT,
  				lease INTEGER,
- 				value bytea,
- 				old_value bytea
+ 				value bytea COMPRESSION lz4,
+ 				old_value bytea COMPRESSION lz4
  			);`,
 
-		`CREATE INDEX IF NOT EXISTS kine_name_index ON kine (name)`,
-		`CREATE INDEX IF NOT EXISTS kine_name_id_index ON kine (name,id)`,
 		`CREATE INDEX IF NOT EXISTS kine_id_deleted_index ON kine (id,deleted)`,
-		`CREATE INDEX IF NOT EXISTS kine_prev_revision_index ON kine (prev_revision)`,
 		`CREATE UNIQUE INDEX IF NOT EXISTS kine_name_prev_revision_uindex ON kine (name, prev_revision)`,
 		`CREATE INDEX IF NOT EXISTS kine_list_query_index on kine(name, id DESC, deleted)`,
 	}
@@ -80,8 +77,19 @@ var (
 		// It is important to set the collation to "C" to ensure that LIKE and COMPARISON
 		// queries use the index.
 		`ALTER TABLE kine ALTER COLUMN name SET DATA TYPE TEXT COLLATE "C" USING name::TEXT COLLATE "C"`,
+		// These indexes are redundant, and only add to the cost of every insert. Lookups by
+		// name, or by name and id, are served by kine_list_query_index, and nothing looks
+		// up rows by prev_revision alone. Releases that still create these indexes do not
+		// require them, but will create them again if started after they are dropped.
+		`DROP INDEX IF EXISTS kine_name_index, kine_name_id_index, kine_prev_revision_index`,
+		// Values that are too large to store inline are compressed twice by every update;
+		// once as the new value, and again as the old value of the next revision. lz4 is
+		// several times cheaper than the default pglz. This only changes how new rows are
+		// stored; rows that are already compressed remain readable.
+		`ALTER TABLE kine ALTER COLUMN value SET COMPRESSION lz4, ALTER COLUMN old_value SET COMPRESSION lz4`,
 	}
-	createDB = `CREATE DATABASE "%s";`
+	compression = ` COMPRESSION lz4`
+	createDB    = `CREATE DATABASE "%s";`
 )
 
 func New(ctx context.Context, wg *sync.WaitGroup, cfg *drivers.Config) (bool, server.Backend, error) {
@@ -178,9 +186,19 @@ func setup(db *sql.DB) error {
 		collationSupported = false
 	}
 
+	// Column compression is configurable as of PostgreSQL 14, but lz4 is only available
+	// if the server was built with support for it.
+	var compressionSupported bool
+	if err := db.QueryRow(`SELECT 'lz4' = ANY(enumvals) FROM pg_settings WHERE name = 'default_toast_compression'`).Scan(&compressionSupported); err != nil {
+		compressionSupported = false
+	}
+
 	for _, stmt := range schema {
 		if !collationSupported {
 			stmt = strings.ReplaceAll(stmt, ` COLLATE "C"`, "")
+		}
+		if !compressionSupported {
+			stmt = strings.ReplaceAll(stmt, compression, "")
 		}
 		logrus.Tracef("SETUP EXEC : %v", query.Strip(stmt))
 		if _, err := db.Exec(stmt); err != nil {
@@ -198,6 +216,10 @@ func setup(db *sql.DB) error {
 		}
 		if !collationSupported {
 			stmt = strings.ReplaceAll(stmt, ` COLLATE "C"`, "")
+		}
+		if !compressionSupported && strings.Contains(stmt, compression) {
+			logrus.Infof("Skipping schema migration %d: lz4 compression is not supported by the database server", i+1)
+			continue
 		}
 		if stmt == "" {
 			continue
