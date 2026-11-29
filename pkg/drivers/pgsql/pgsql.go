@@ -4,6 +4,8 @@ import (
 	"context"
 	"database/sql"
 	"database/sql/driver"
+	_ "embed"
+	"errors"
 	"fmt"
 	"net/url"
 	"os"
@@ -75,7 +77,7 @@ var (
 	listSQL    = fmt.Sprintf(listFmt, distinctNameSQL, generic.CurrentRevSQL, generic.CompactRevSQL, generic.Columns, query.LimitToken, generic.Nulls(generic.Columns))
 	listValSQL = fmt.Sprintf(listFmt, distinctNameSQL, generic.CurrentRevSQL, generic.CompactRevSQL, generic.WithVal, query.LimitToken, generic.Nulls(generic.WithVal))
 
-	schemaMigrations = []string{
+	tableMigrations = []string{
 		`ALTER TABLE kine ALTER COLUMN id SET DATA TYPE BIGINT, ALTER COLUMN create_revision SET DATA TYPE BIGINT, ALTER COLUMN prev_revision SET DATA TYPE BIGINT; ALTER SEQUENCE kine_id_seq AS BIGINT`,
 		// It is important to set the collation to "C" to ensure that LIKE and COMPARISON
 		// queries use the index.
@@ -83,6 +85,9 @@ var (
 	}
 	createDB = `CREATE DATABASE "%s";`
 )
+
+//go:embed migrations/003_compaction_index.sql
+var compactIndexSQL string
 
 // Scan in revision order so PostgreSQL can stop at the batch limit. The left
 // join returns the current and compact revisions even when no events match.
@@ -210,6 +215,41 @@ func New(ctx context.Context, wg *sync.WaitGroup, cfg *drivers.Config) (bool, se
 
 func setup(ctx context.Context, db *sql.DB, postgres bool) error {
 	logrus.Infof("Configuring database table schema and indexes, this may take a moment...")
+	schemaVersion, _ := strconv.ParseUint(os.Getenv("KINE_SCHEMA_MIGRATION"), 10, 64)
+	for attempt := 1; ; attempt++ {
+		err := setupSchema(ctx, db, postgres, schemaVersion)
+		if err == nil {
+			logrus.Infof("Database tables and indexes are up to date")
+			return nil
+		}
+		if !postgres || attempt >= 5 || !retrySchemaSetup(err) {
+			return err
+		}
+		logrus.Warnf("Retrying concurrent database schema setup: %v", err)
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(time.Duration(attempt) * 100 * time.Millisecond):
+		}
+	}
+}
+
+func retrySchemaSetup(err error) bool {
+	var pgErr *pgconn.PgError
+	if !errors.As(err, &pgErr) {
+		return false
+	}
+	// A replica running startup DDL can hold a snapshot needed by a
+	// concurrent index build while waiting to lock the same table.
+	if pgErr.Code == pgerrcode.DeadlockDetected {
+		return true
+	}
+	// Concurrent CREATE IF NOT EXISTS can race the first catalog insert.
+	return pgErr.Code == pgerrcode.UniqueViolation && pgErr.SchemaName == "pg_catalog" &&
+		(pgErr.ConstraintName == "pg_type_typname_nsp_index" || pgErr.ConstraintName == "pg_class_relname_nsp_index")
+}
+
+func setupSchema(ctx context.Context, db *sql.DB, postgres bool, schemaVersion uint64) error {
 	for _, stmt := range schema {
 		if !postgres {
 			stmt = strings.ReplaceAll(stmt, ` COLLATE "C"`, "")
@@ -220,12 +260,28 @@ func setup(ctx context.Context, db *sql.DB, postgres bool) error {
 		}
 	}
 
-	// Run enabled schama migrations.
-	// Note that the schema created by the `schema` var is always the latest revision;
-	// migrations should handle deltas between prior schema versions.
-	schemaVersion, _ := strconv.ParseUint(os.Getenv("KINE_SCHEMA_MIGRATION"), 10, 64)
-	for i, stmt := range schemaMigrations {
-		if i >= int(schemaVersion) {
+	// Apply requested upgrades to older table layouts.
+	migrations := tableMigrations
+	if postgres && schemaVersion >= 3 {
+		// Replaying the older ALTERs on an up-to-date table takes an exclusive
+		// lock before the concurrent index build can even start.
+		var currentLayout bool
+		if err := db.QueryRowContext(ctx, `
+			SELECT COUNT(*) FILTER (WHERE attname IN ('id', 'create_revision', 'prev_revision')
+				AND atttypid = 'bigint'::regtype) = 3
+			AND COUNT(*) FILTER (WHERE attname = 'name' AND atttypid = 'text'::regtype
+				AND attcollation = 'pg_catalog."C"'::regcollation) = 1
+			AND EXISTS (SELECT FROM pg_sequence WHERE seqrelid = pg_get_serial_sequence('kine', 'id')::regclass
+				AND seqtypid = 'bigint'::regtype)
+			FROM pg_attribute WHERE attrelid = 'kine'::regclass`).Scan(&currentLayout); err != nil {
+			return err
+		}
+		if currentLayout {
+			migrations = nil
+		}
+	}
+	for i, stmt := range migrations {
+		if uint64(i) >= schemaVersion {
 			break
 		}
 		if !postgres {
@@ -239,8 +295,35 @@ func setup(ctx context.Context, db *sql.DB, postgres bool) error {
 			return err
 		}
 	}
+	// This index trades write overhead for cheaper compaction of create-heavy
+	// ranges. It is opt-in on both new and existing PostgreSQL databases.
+	if postgres && schemaVersion >= 3 {
+		if err := ensureCompactIndex(ctx, db); err != nil {
+			return fmt.Errorf("create compaction index: %w", err)
+		}
+	}
 
-	logrus.Infof("Database tables and indexes are up to date")
+	return nil
+}
+
+func ensureCompactIndex(ctx context.Context, db *sql.DB) error {
+	if _, err := db.ExecContext(ctx, compactIndexSQL); err != nil {
+		return err
+	}
+	// IF NOT EXISTS also matches an invalid index left by a cancelled build.
+	var valid bool
+	var namespace string
+	if err := db.QueryRowContext(ctx, `SELECT i.indisvalid, n.nspname FROM pg_index i
+		JOIN pg_class c ON c.oid = i.indexrelid
+		JOIN pg_namespace n ON n.oid = c.relnamespace
+		WHERE i.indrelid = 'kine'::regclass AND c.relname = 'kine_compaction_candidate_index'`).Scan(&valid, &namespace); err != nil {
+		return err
+	}
+	if !valid {
+		index := pgx.Identifier{namespace, "kine_compaction_candidate_index"}
+		_, err := db.ExecContext(ctx, "REINDEX INDEX CONCURRENTLY "+index.Sanitize())
+		return err
+	}
 	return nil
 }
 

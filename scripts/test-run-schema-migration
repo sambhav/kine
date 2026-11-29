@@ -70,7 +70,12 @@ start-test() {
       docker container rm -f -v $container
     done
     rm -rf $TEST_DIR/kine/*
-    KINE_IMAGE=$IMAGE KINE_ENDPOINT="postgres://postgres:$pass@$ip:$port/postgres?sslmode=disable" KINE_ENV="-e KINE_SCHEMA_MIGRATION=$SCHEMA_MIGRATION_VERSION" provision-kine
+    KINE_IMAGE=$IMAGE KINE_ENDPOINT="postgres://postgres:$pass@$ip:$port/postgres?sslmode=disable" KINE_ENV="-e KINE_SCHEMA_MIGRATION=3" provision-kine
+    local valid
+    valid=$(docker run --rm -e PGPASSWORD="$pass" "$image" psql -XAt \
+        --host="$ip" --port="$port" --username=postgres \
+        --command="SELECT indisvalid FROM pg_index WHERE indrelid = 'kine'::regclass AND indexrelid = 'kine_compaction_candidate_index'::regclass")
+    [[ "$valid" == "t" ]] || return 1
     local kine_url=$(cat $TEST_DIR/kine/*/metadata/url)
     K3S_DATASTORE_ENDPOINT=$kine_url provision-cluster
 }
