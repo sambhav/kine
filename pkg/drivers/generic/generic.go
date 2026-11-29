@@ -496,34 +496,17 @@ func (d *Generic) CurrentRevision(ctx context.Context) (int64, error) {
 }
 
 func (d *Generic) After(ctx context.Context, key, end string, rev, limit int64) (*sql.Rows, error) {
-	var sql *query.Named
 	if key == "" {
-		sql = d.AfterAllOldValSQL
-		if limit > 0 {
-			sql = sql.Appendf("LIMIT %d", limit)
-		}
-		return d.query(ctx, sql, rev)
+		return d.query(ctx, d.AfterAllOldValSQL.WithLimit(limit), rev)
 	}
 	if end == "" {
-		sql = d.AfterSingleOldValSQL
-		if limit > 0 {
-			sql = sql.Appendf("LIMIT %d", limit)
-		}
-		return d.query(ctx, sql, key, rev)
+		return d.query(ctx, d.AfterSingleOldValSQL.WithLimit(limit), key, rev)
 	}
-	sql = d.AfterOldValSQL
-	if limit > 0 {
-		sql = sql.Appendf("LIMIT %d", limit)
-	}
-	return d.query(ctx, sql, key, end, rev)
+	return d.query(ctx, d.AfterOldValSQL.WithLimit(limit), key, end, rev)
 }
 
 func (d *Generic) PrepareAfter(ctx context.Context, limit int64) (*query.Stmt, error) {
-	sql := d.AfterAllOldValSQL
-	if limit > 0 {
-		sql = sql.Appendf("LIMIT %d", limit)
-	}
-	return d.prepare(ctx, sql)
+	return d.prepare(ctx, d.AfterAllOldValSQL.WithLimit(limit))
 }
 
 func (d *Generic) QueryAfter(ctx context.Context, stmt *query.Stmt, rev int64) (*sql.Rows, error) {

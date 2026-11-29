@@ -84,6 +84,33 @@ var (
 	createDB = `CREATE DATABASE "%s";`
 )
 
+// Scan in revision order so PostgreSQL can stop at the batch limit. The left
+// join returns the current and compact revisions even when no events match.
+func afterSQL(predicate string) string {
+	return fmt.Sprintf(`
+		SELECT rev.*, events.*
+		FROM (SELECT (%s) AS current_rev, (%s) AS compact_rev) AS rev
+		LEFT JOIN (
+			SELECT %s FROM kine WHERE %s ORDER BY id %s
+		) AS events ON TRUE
+		ORDER BY events.id`, generic.CurrentRevSQL, generic.CompactRevSQL, generic.WithOldVal, predicate, query.LimitToken)
+}
+
+// A key is live at the requested revision if its newest row is also its
+// newest live row. Both maxima can be computed in one pass over the range.
+func countSQL(where string, historical bool) string {
+	revisions := "(" + generic.CurrentRevSQL + ")"
+	if historical {
+		revisions += ", (" + generic.CompactRevSQL + ")"
+	}
+	return fmt.Sprintf(`
+		SELECT %s, COUNT(*)
+		FROM (
+			SELECT name FROM kine %s GROUP BY name
+			HAVING MAX(id) = MAX(id) FILTER (WHERE deleted = 0) OR ?
+		) AS keys`, revisions, where)
+}
+
 func New(ctx context.Context, wg *sync.WaitGroup, cfg *drivers.Config) (bool, server.Backend, error) {
 	config, err := prepareConfig(cfg.DataSourceName, cfg.BackendTLSConfig)
 	if err != nil {
@@ -160,30 +187,35 @@ func New(ctx context.Context, wg *sync.WaitGroup, cfg *drivers.Config) (bool, se
 		}
 		return startKey
 	}
-	if err := setup(dialect.DB); err != nil {
+	var version string
+	// Preserve the PostgreSQL default if the server does not report a version.
+	_ = dialect.DB.QueryRowContext(ctx, "SELECT version()").Scan(&version)
+	postgres := !strings.Contains(strings.ToLower(version), "cockroachdb")
+	if postgres {
+		dialect.AfterAllOldValSQL = query.New(afterSQL("id > ?"), opts, "AfterAllOldVal")
+		dialect.AfterSingleOldValSQL = query.New(afterSQL("name = ? AND id > ?"), opts, "AfterSingleOldVal")
+		dialect.AfterOldValSQL = query.New(afterSQL("name >= ? AND name < ? AND id > ?"), opts, "AfterOldVal")
+		const keyRange = "WHERE name >= ? AND name < ?"
+		dialect.CountAllCurrentSQL = query.New(countSQL("", false), opts, "CountAllCurrent")
+		dialect.CountCurrentSQL = query.New(countSQL(keyRange, false), opts, "CountCurrent")
+		dialect.CountAllRevisionSQL = query.New(countSQL("WHERE id <= ?", true), opts, "CountAllRevision")
+		dialect.CountRevisionSQL = query.New(countSQL(keyRange+" AND id <= ?", true), opts, "CountRevision")
+	}
+	if err := setup(ctx, dialect.DB, postgres); err != nil {
 		return false, nil, err
 	}
 
 	return true, logstructured.New(sqllog.New(dialect, wg, cfg)), nil
 }
 
-func setup(db *sql.DB) error {
+func setup(ctx context.Context, db *sql.DB, postgres bool) error {
 	logrus.Infof("Configuring database table schema and indexes, this may take a moment...")
-	var version string
-	collationSupported := true
-	if err := db.QueryRow("select version()").Scan(&version); err == nil && strings.Contains(strings.ToLower(version), "cockroachdb") {
-		// CockroadDB does not seem to support "C" as a collation
-		// It looks like it's using golang.org/x/text/language and ends up calling something like v, err := language.Parse("C")
-		// which parses it as a BCP47 language tag instead of a collation.
-		collationSupported = false
-	}
-
 	for _, stmt := range schema {
-		if !collationSupported {
+		if !postgres {
 			stmt = strings.ReplaceAll(stmt, ` COLLATE "C"`, "")
 		}
 		logrus.Tracef("SETUP EXEC : %v", query.Strip(stmt))
-		if _, err := db.Exec(stmt); err != nil {
+		if _, err := db.ExecContext(ctx, stmt); err != nil {
 			return err
 		}
 	}
@@ -196,14 +228,14 @@ func setup(db *sql.DB) error {
 		if i >= int(schemaVersion) {
 			break
 		}
-		if !collationSupported {
+		if !postgres {
 			stmt = strings.ReplaceAll(stmt, ` COLLATE "C"`, "")
 		}
 		if stmt == "" {
 			continue
 		}
 		logrus.Tracef("SETUP EXEC MIGRATION %d: %v", i, query.Strip(stmt))
-		if _, err := db.Exec(stmt); err != nil {
+		if _, err := db.ExecContext(ctx, stmt); err != nil {
 			return err
 		}
 	}
