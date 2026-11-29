@@ -39,7 +39,7 @@ var (
 		fkv AS (SELECT * FROM mkv UNION ALL SELECT %s WHERE NOT EXISTS (SELECT * FROM mkv))
 		SELECT * FROM ckv, fkv ORDER BY name ASC
 		`
-	insertSQL = `
+	InsertFmt = `
 		INSERT %s INTO kine(name, created, deleted, create_revision, prev_revision, lease, value, old_value)
 		WITH
 		op AS (SELECT CAST(? AS %s) AS bits),
@@ -67,7 +67,11 @@ type ErrRetry func(error) bool
 type TranslateErr func(error) error
 type ErrCode func(error) string
 type SubstituteFunc func(string) string
-type queryRowFunc func(context.Context, *query.Named, ...any) (result *sql.Row)
+
+// InsertFunc executes an insert query within its own read-committed
+// transaction, and returns the id of the inserted row. It must return
+// sql.ErrNoRows if the query did not insert a row.
+type InsertFunc func(ctx context.Context, sql *query.Named, args ...any) (int64, error)
 
 type ConnectionPoolConfig struct {
 	MaxIdle     int           // zero means defaultMaxIdleConns; negative means 0
@@ -111,6 +115,7 @@ type Generic struct {
 	GetSizeSQL              *query.Named
 	Retry                   ErrRetry
 	InsertRetry             ErrRetry
+	InsertFunc              InsertFunc
 	TxRetry                 ErrRetry
 	TranslateErr            TranslateErr
 	TranslateStartKeyFunc   SubstituteFunc
@@ -205,8 +210,8 @@ func OpenDB(ctx context.Context, wg *sync.WaitGroup, driverName string, connecto
 		GetRevisionAfterValSQL:  query.New(fmt.Sprintf(listValSQL, "AND id <= ?"), opts, "GetRevisionAfterVal"),
 		CurrentRevSQL:           query.New(CurrentRevSQL, opts, "CurrentRev"),
 		CompactRevSQL:           query.New(CompactRevSQL, opts, "CompactRev"),
-		InsertSQL:               query.New(fmt.Sprintf(insertSQL, opts.ConflictPre, opts.IntegerType, opts.ConflictPost), opts, "Insert"),
-		InsertReturningSQL:      query.New(fmt.Sprintf(insertSQL, opts.ConflictPre, opts.IntegerType, opts.ConflictPost)+" RETURNING id", opts, "InsertReturning"),
+		InsertSQL:               query.New(fmt.Sprintf(InsertFmt, opts.ConflictPre, opts.IntegerType, opts.ConflictPost), opts, "Insert"),
+		InsertReturningSQL:      query.New(fmt.Sprintf(InsertFmt, opts.ConflictPre, opts.IntegerType, opts.ConflictPost)+" RETURNING id", opts, "InsertReturning"),
 
 		GetSingleSQL: query.New(fmt.Sprintf(`
 			WITH
@@ -545,36 +550,30 @@ func (d *Generic) IsTxRetry(err error) bool {
 	return d.TxRetry != nil && d.TxRetry(err)
 }
 
-func (d *Generic) Insert(ctx context.Context, key string, created, deleted bool, previousRevision, ttl int64, value []byte) (id int64, err error) {
-	if d.TranslateErr != nil {
-		defer func() {
-			if err != nil {
-				err = d.TranslateErr(err)
-			}
-		}()
+// Insert inserts a new row within its own read-committed transaction. The id of
+// the new row is returned, or 0 if the row was not inserted due to the key's
+// current revision or state not matching what is required by the insert.
+func (d *Generic) Insert(ctx context.Context, key string, created, deleted bool, previousRevision, ttl int64, value []byte) (int64, error) {
+	if d.InsertFunc != nil {
+		id, err := retryInsert(ctx, d.InsertFunc, d.InsertRetry, d.InsertReturningSQL, insertArgs(key, created, deleted, previousRevision, ttl, value)...)
+		if err != nil && d.TranslateErr != nil {
+			err = d.TranslateErr(err)
+		}
+		return id, err
 	}
 
-	createInt := boolToInt(created)
-	deleteInt := boolToInt(deleted)
-	opBits := createInt<<1 | deleteInt
-	cols := []any{opBits, previousRevision, key, createInt, deleteInt, previousRevision, ttl, value, key, previousRevision}
-
-	if d.LastInsertID {
-		res, err := d.execute(ctx, d.InsertSQL, cols...)
-		if err != nil {
-			return 0, err
-		}
-		rows, err := res.RowsAffected()
-		if err != nil {
-			return 0, err
-		}
-		if rows == 0 {
-			return 0, nil
-		}
-		return res.LastInsertId()
+	tx, err := d.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+	if err != nil {
+		return 0, err
 	}
-
-	return retryInsert(ctx, d.queryRow, d.InsertRetry, d.InsertReturningSQL, cols...)
+	id, err := tx.Insert(ctx, key, created, deleted, previousRevision, ttl, value)
+	if err != nil {
+		return 0, errors.Join(err, tx.Rollback())
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return id, nil
 }
 
 func (d *Generic) GetSize(ctx context.Context) (int64, error) {
@@ -609,18 +608,25 @@ func Nulls(cols string) string {
 	return strings.Join(c, ", ")
 }
 
+// insertArgs returns the insert query args for the given row.
+func insertArgs(key string, created, deleted bool, previousRevision, ttl int64, value []byte) []any {
+	createInt := boolToInt(created)
+	deleteInt := boolToInt(deleted)
+	opBits := createInt<<1 | deleteInt
+	return []any{opBits, previousRevision, key, createInt, deleteInt, previousRevision, ttl, value, key, previousRevision}
+}
+
 // retryInsert handles retrying inserts if the driver indicates a retriable insert error, to
 // avoid presenting a spurious duplicate key error to the client. Drivers without LastInsertID
 // support may conflict on the serial id key when inserting rows, as the ID is reserved at the
 // beginning of the implicit transaction, but does not become visible until the transaction
 // completes, at which point we may have already created a gap fill record.
-func retryInsert(ctx context.Context, queryRow queryRowFunc, insertRetry ErrRetry, insertSQL *query.Named, args ...any) (int64, error) {
+func retryInsert(ctx context.Context, insert InsertFunc, insertRetry ErrRetry, insertSQL *query.Named, args ...any) (int64, error) {
 	wait := strategy.Backoff(backoff.Linear(100 * time.Millisecond))
 	var id int64
 	var err error
 	for i := range uint(20) {
-		row := queryRow(ctx, insertSQL, args...)
-		err = row.Scan(&id)
+		id, err = insert(ctx, insertSQL, args...)
 
 		if err == nil {
 			break
@@ -632,7 +638,7 @@ func retryInsert(ctx context.Context, queryRow queryRowFunc, insertRetry ErrRetr
 			metrics.InsertErrorsTotal.WithLabelValues("false").Inc()
 			return 0, err
 		}
-		logrus.Debugf("Retriable insert error for key %v: %v", args[1], err)
+		logrus.Debugf("Retriable insert error for key %v: %v", args[2], err)
 		metrics.InsertErrorsTotal.WithLabelValues("true").Inc()
 		wait(i)
 	}

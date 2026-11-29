@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"database/sql/driver"
+	"errors"
 	"fmt"
 	"net/url"
 	"os"
@@ -21,6 +22,7 @@ import (
 	"github.com/k3s-io/kine/pkg/drivers/generic"
 	"github.com/k3s-io/kine/pkg/logstructured"
 	"github.com/k3s-io/kine/pkg/logstructured/sqllog"
+	"github.com/k3s-io/kine/pkg/metrics"
 	"github.com/k3s-io/kine/pkg/query"
 	"github.com/k3s-io/kine/pkg/server"
 	"github.com/k3s-io/kine/pkg/tls"
@@ -43,14 +45,11 @@ var (
 				create_revision BIGINT,
 				prev_revision BIGINT,
  				lease INTEGER,
- 				value bytea,
- 				old_value bytea
+ 				value bytea COMPRESSION lz4,
+ 				old_value bytea COMPRESSION lz4
  			);`,
 
-		`CREATE INDEX IF NOT EXISTS kine_name_index ON kine (name)`,
-		`CREATE INDEX IF NOT EXISTS kine_name_id_index ON kine (name,id)`,
 		`CREATE INDEX IF NOT EXISTS kine_id_deleted_index ON kine (id,deleted)`,
-		`CREATE INDEX IF NOT EXISTS kine_prev_revision_index ON kine (prev_revision)`,
 		`CREATE UNIQUE INDEX IF NOT EXISTS kine_name_prev_revision_uindex ON kine (name, prev_revision)`,
 		`CREATE INDEX IF NOT EXISTS kine_list_query_index on kine(name, id DESC, deleted)`,
 	}
@@ -75,13 +74,47 @@ var (
 	listSQL    = fmt.Sprintf(listFmt, distinctNameSQL, generic.CurrentRevSQL, generic.CompactRevSQL, generic.Columns, query.LimitToken, generic.Nulls(generic.Columns))
 	listValSQL = fmt.Sprintf(listFmt, distinctNameSQL, generic.CurrentRevSQL, generic.CompactRevSQL, generic.WithVal, query.LimitToken, generic.Nulls(generic.WithVal))
 
+	// A key exists if its latest revision is not a delete, which is the case if the
+	// highest revision of the key is also its highest non-deleted revision. This
+	// requires only a single pass over the revisions of the keys being counted,
+	// instead of joining each key's latest revision back to the table to check if it
+	// was deleted. The pass can be satisfied entirely from kine_list_query_index.
+	countFmt = `
+		SELECT %s, COUNT(*)
+		FROM (
+			SELECT 1 FROM kine %s
+			GROUP BY name
+			HAVING (MAX(id) = MAX(id) FILTER (WHERE deleted = 0) OR ?)
+		) AS ckv`
+	countRevs        = fmt.Sprintf("(%s)", generic.CurrentRevSQL)
+	countCompactRevs = fmt.Sprintf("(%s), (%s)", generic.CurrentRevSQL, generic.CompactRevSQL)
+
 	schemaMigrations = []string{
 		`ALTER TABLE kine ALTER COLUMN id SET DATA TYPE BIGINT, ALTER COLUMN create_revision SET DATA TYPE BIGINT, ALTER COLUMN prev_revision SET DATA TYPE BIGINT; ALTER SEQUENCE kine_id_seq AS BIGINT`,
 		// It is important to set the collation to "C" to ensure that LIKE and COMPARISON
 		// queries use the index.
 		`ALTER TABLE kine ALTER COLUMN name SET DATA TYPE TEXT COLLATE "C" USING name::TEXT COLLATE "C"`,
+		// These indexes are redundant, and only add to the cost of every insert. Lookups by
+		// name, or by name and id, are served by kine_list_query_index, and nothing looks
+		// up rows by prev_revision alone. Releases that still create these indexes do not
+		// require them, but will create them again if started after they are dropped.
+		`DROP INDEX IF EXISTS kine_name_index, kine_name_id_index, kine_prev_revision_index`,
+		// Values that are too large to store inline are compressed twice by every update;
+		// once as the new value, and again as the old value of the next revision. lz4 is
+		// several times cheaper than the default pglz. This only changes how new rows are
+		// stored; rows that are already compressed remain readable.
+		`ALTER TABLE kine ALTER COLUMN value SET COMPRESSION lz4, ALTER COLUMN old_value SET COMPRESSION lz4`,
 	}
-	createDB = `CREATE DATABASE "%s";`
+	compression = ` COMPRESSION lz4`
+	createDB    = `CREATE DATABASE "%s";`
+
+	// insertConflict limits the conflicts ignored by an insert to the ones that indicate
+	// that the key has been modified by someone else. A conflict on the primary key means
+	// that the poll loop filled the revision that was reserved for this row before the row
+	// was written; this must be raised as an error so that the insert can be retried.
+	insertConflict = `ON CONFLICT (name, prev_revision) DO NOTHING`
+	insertBegin    = `BEGIN ISOLATION LEVEL READ COMMITTED`
+	insertCommit   = `COMMIT`
 )
 
 func New(ctx context.Context, wg *sync.WaitGroup, cfg *drivers.Config) (bool, server.Backend, error) {
@@ -131,6 +164,13 @@ func New(ctx context.Context, wg *sync.WaitGroup, cfg *drivers.Config) (bool, se
 	dialect.ListCurrentValSQL = query.New(fmt.Sprintf(listValSQL, ""), opts, "ListCurrentVal")
 	dialect.GetRevisionAfterSQL = query.New(fmt.Sprintf(listSQL, "AND id <= ?"), opts, "GetRevisionAfter")
 	dialect.GetRevisionAfterValSQL = query.New(fmt.Sprintf(listValSQL, "AND id <= ?"), opts, "GetRevisionAfterVal")
+	dialect.CountCurrentSQL = query.New(fmt.Sprintf(countFmt, countRevs, "WHERE name >= ? AND name < ?"), opts, "CountCurrent")
+	dialect.CountAllCurrentSQL = query.New(fmt.Sprintf(countFmt, countRevs, ""), opts, "CountAllCurrent")
+	dialect.CountRevisionSQL = query.New(fmt.Sprintf(countFmt, countCompactRevs, "WHERE name >= ? AND name < ? AND id <= ?"), opts, "CountRevision")
+	dialect.CountAllRevisionSQL = query.New(fmt.Sprintf(countFmt, countCompactRevs, "WHERE id <= ?"), opts, "CountAllRevision")
+	dialect.InsertSQL = query.New(fmt.Sprintf(generic.InsertFmt, opts.ConflictPre, opts.IntegerType, insertConflict), opts, "Insert")
+	dialect.InsertReturningSQL = dialect.InsertSQL.Appendf("RETURNING id")
+	dialect.InsertFunc = insertFunc(dialect)
 	dialect.FillRetryDuration = time.Millisecond + 5
 	dialect.InsertRetry = func(err error) bool {
 		if err, ok := err.(*pgconn.PgError); ok && err.Code == pgerrcode.UniqueViolation && err.ConstraintName == "kine_pkey" {
@@ -167,6 +207,68 @@ func New(ctx context.Context, wg *sync.WaitGroup, cfg *drivers.Config) (bool, se
 	return true, logstructured.New(sqllog.New(dialect, wg, cfg)), nil
 }
 
+// insertFunc returns a function that runs an insert within its own read-committed
+// transaction. The statements that begin and commit the transaction are sent to the
+// server along with the insert, so that the whole transaction takes a single network
+// round trip, and the connection is not held idle in a transaction between statements.
+func insertFunc(d *generic.Generic) generic.InsertFunc {
+	return func(ctx context.Context, insert *query.Named, args ...any) (id int64, err error) {
+		filled := insert.Fill(args)
+		logrus.Tracef("TX QUERY ROW: %s", filled)
+		startTime := time.Now()
+		defer func() {
+			metrics.ObserveSQL(startTime, d.ErrCode(err), 0, filled)
+		}()
+
+		conn, err := d.DB.Conn(ctx)
+		if err != nil {
+			return 0, err
+		}
+		defer conn.Close()
+
+		inserted := false
+		err = conn.Raw(func(driverConn any) error {
+			stdConn, ok := driverConn.(*stdlib.Conn)
+			if !ok {
+				return fmt.Errorf("unsupported driver connection type %T", driverConn)
+			}
+			pgxConn := stdConn.Conn()
+
+			batch := &pgx.Batch{}
+			batch.Queue(insertBegin)
+			batch.Queue(insert.Query, args...).QueryRow(func(row pgx.Row) error {
+				if err := row.Scan(&id); err != nil {
+					if errors.Is(err, pgx.ErrNoRows) {
+						return nil
+					}
+					return err
+				}
+				inserted = true
+				return nil
+			})
+			batch.Queue(insertCommit)
+			err := pgxConn.SendBatch(ctx, batch).Close()
+
+			// The server skips the rest of the batch when a statement fails, which leaves
+			// the transaction open. It must be ended before the connection is reused.
+			if !pgxConn.IsClosed() && pgxConn.PgConn().TxStatus() != 'I' {
+				if _, rerr := pgxConn.Exec(ctx, "ROLLBACK"); rerr != nil {
+					pgxConn.Close(ctx)
+					err = errors.Join(err, rerr)
+				}
+			}
+			return err
+		})
+		if err != nil {
+			return 0, err
+		}
+		if !inserted {
+			return 0, sql.ErrNoRows
+		}
+		return id, nil
+	}
+}
+
 func setup(db *sql.DB) error {
 	logrus.Infof("Configuring database table schema and indexes, this may take a moment...")
 	var version string
@@ -178,9 +280,19 @@ func setup(db *sql.DB) error {
 		collationSupported = false
 	}
 
+	// Column compression is configurable as of PostgreSQL 14, but lz4 is only available
+	// if the server was built with support for it.
+	var compressionSupported bool
+	if err := db.QueryRow(`SELECT 'lz4' = ANY(enumvals) FROM pg_settings WHERE name = 'default_toast_compression'`).Scan(&compressionSupported); err != nil {
+		compressionSupported = false
+	}
+
 	for _, stmt := range schema {
 		if !collationSupported {
 			stmt = strings.ReplaceAll(stmt, ` COLLATE "C"`, "")
+		}
+		if !compressionSupported {
+			stmt = strings.ReplaceAll(stmt, compression, "")
 		}
 		logrus.Tracef("SETUP EXEC : %v", query.Strip(stmt))
 		if _, err := db.Exec(stmt); err != nil {
@@ -198,6 +310,10 @@ func setup(db *sql.DB) error {
 		}
 		if !collationSupported {
 			stmt = strings.ReplaceAll(stmt, ` COLLATE "C"`, "")
+		}
+		if !compressionSupported && strings.Contains(stmt, compression) {
+			logrus.Infof("Skipping schema migration %d: lz4 compression is not supported by the database server", i+1)
+			continue
 		}
 		if stmt == "" {
 			continue
