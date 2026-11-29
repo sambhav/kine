@@ -21,10 +21,26 @@
   ],
   "count": [
     "\n\t\t\tSELECT (SELECT MAX(id) AS current_rev FROM kine), COUNT(id)\n\t\t\tFROM kine\n\t\t\tINNER JOIN (SELECT MAX(id) AS id FROM kine WHERE name >= ? AND name < ?  GROUP BY name) AS mkv USING (id)\n\t\t\tWHERE (deleted = 0 OR ?)",
-    "\n\t\tSELECT (SELECT MAX(id) AS current_rev FROM kine), COUNT(*)\n\t\tFROM (\n\t\t\tSELECT name FROM kine WHERE name >= ? AND name < ?  GROUP BY name\n\t\t\tHAVING MAX(id) = MAX(CASE WHEN deleted = 0 THEN id END) OR ?\n\t\t) AS keys"
+    "\n\t\tSELECT (SELECT MAX(id) AS current_rev FROM kine), COUNT(*)\n\t\tFROM (\n\t\t\tSELECT name FROM kine WHERE name >= ? AND name < ?  GROUP BY name\n\t\t\tHAVING MAX(id) = MAX(CASE WHEN deleted = 0 THEN id END) OR ?\n\t\t) AS counted_keys"
   ],
   "hcount": [
     "\n\t\t\tSELECT (SELECT MAX(id) AS current_rev FROM kine), (SELECT MAX(prev_revision) AS compact_rev FROM kine WHERE name = 'compact_rev_key'), COUNT(id)\n\t\t\tFROM kine\n\t\t\tINNER JOIN (SELECT MAX(id) AS id FROM kine WHERE name >= ? AND name < ? AND id <= ? GROUP BY name) AS mkv USING (id)\n\t\t\tWHERE (deleted = 0 OR ?)",
-    "\n\t\tSELECT (SELECT MAX(id) AS current_rev FROM kine), (SELECT MAX(prev_revision) AS compact_rev FROM kine WHERE name = 'compact_rev_key'), COUNT(*)\n\t\tFROM (\n\t\t\tSELECT name FROM kine WHERE name >= ? AND name < ? AND id <= ? GROUP BY name\n\t\t\tHAVING MAX(id) = MAX(CASE WHEN deleted = 0 THEN id END) OR ?\n\t\t) AS keys"
+    "\n\t\tSELECT (SELECT MAX(id) AS current_rev FROM kine), (SELECT MAX(prev_revision) AS compact_rev FROM kine WHERE name = 'compact_rev_key'), COUNT(*)\n\t\tFROM (\n\t\t\tSELECT name FROM kine WHERE name >= ? AND name < ? AND id <= ? GROUP BY name\n\t\t\tHAVING MAX(id) = MAX(CASE WHEN deleted = 0 THEN id END) OR ?\n\t\t) AS counted_keys"
+  ],
+  "watchNearHead": [
+    "\n\t\t\tWITH\n\t\t\tckv AS (SELECT * FROM (SELECT MAX(id) AS current_rev FROM kine) AS current_rev, (SELECT MAX(prev_revision) AS compact_rev FROM kine WHERE name = 'compact_rev_key') AS compact_rev),\n\t\t\tmkv AS (SELECT id, name, created, deleted, create_revision, prev_revision, lease, value, old_value FROM kine WHERE id > ?),\n\t\t\tfkv AS (SELECT * FROM mkv UNION ALL SELECT NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL WHERE NOT EXISTS (SELECT * FROM mkv))\n\t\t\tSELECT * FROM ckv, fkv ORDER BY id ASC LIMIT 100",
+    "\n\t\tSELECT rev.*, events.*\n\t\tFROM (SELECT (SELECT MAX(id) AS current_rev FROM kine) AS current_rev, (SELECT MAX(prev_revision) AS compact_rev FROM kine WHERE name = 'compact_rev_key') AS compact_rev) AS rev\n\t\tLEFT JOIN (\n\t\t\tSELECT id, name, created, deleted, create_revision, prev_revision, lease, value, old_value FROM kine WHERE id > ? ORDER BY id LIMIT 100\n\t\t) AS events ON TRUE\n\t\tORDER BY events.id"
+  ],
+  "watchCaughtUp": [
+    "\n\t\t\tWITH\n\t\t\tckv AS (SELECT * FROM (SELECT MAX(id) AS current_rev FROM kine) AS current_rev, (SELECT MAX(prev_revision) AS compact_rev FROM kine WHERE name = 'compact_rev_key') AS compact_rev),\n\t\t\tmkv AS (SELECT id, name, created, deleted, create_revision, prev_revision, lease, value, old_value FROM kine WHERE id > ?),\n\t\t\tfkv AS (SELECT * FROM mkv UNION ALL SELECT NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL WHERE NOT EXISTS (SELECT * FROM mkv))\n\t\t\tSELECT * FROM ckv, fkv ORDER BY id ASC LIMIT 100",
+    "\n\t\tSELECT rev.*, events.*\n\t\tFROM (SELECT (SELECT MAX(id) AS current_rev FROM kine) AS current_rev, (SELECT MAX(prev_revision) AS compact_rev FROM kine WHERE name = 'compact_rev_key') AS compact_rev) AS rev\n\t\tLEFT JOIN (\n\t\t\tSELECT id, name, created, deleted, create_revision, prev_revision, lease, value, old_value FROM kine WHERE id > ? ORDER BY id LIMIT 100\n\t\t) AS events ON TRUE\n\t\tORDER BY events.id"
+  ],
+  "watchRangeSparse": [
+    "\n\t\t\tWITH\n\t\t\tckv AS (SELECT * FROM (SELECT MAX(id) AS current_rev FROM kine) AS current_rev, (SELECT MAX(prev_revision) AS compact_rev FROM kine WHERE name = 'compact_rev_key') AS compact_rev),\n\t\t\tmkv AS (SELECT id, name, created, deleted, create_revision, prev_revision, lease, value, old_value FROM kine WHERE name >= ? AND name < ? AND id > ?),\n\t\t\tfkv AS (SELECT * FROM mkv UNION ALL SELECT NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL WHERE NOT EXISTS (SELECT * FROM mkv))\n\t\t\tSELECT * FROM ckv, fkv ORDER BY id ASC LIMIT 100",
+    "\n\t\tSELECT rev.*, events.*\n\t\tFROM (SELECT (SELECT MAX(id) AS current_rev FROM kine) AS current_rev, (SELECT MAX(prev_revision) AS compact_rev FROM kine WHERE name = 'compact_rev_key') AS compact_rev) AS rev\n\t\tLEFT JOIN (\n\t\t\tSELECT id, name, created, deleted, create_revision, prev_revision, lease, value, old_value FROM kine WHERE name >= ? AND name < ? AND id > ? ORDER BY id LIMIT 100\n\t\t) AS events ON TRUE\n\t\tORDER BY events.id"
+  ],
+  "countSmall": [
+    "\n\t\t\tSELECT (SELECT MAX(id) AS current_rev FROM kine), COUNT(id)\n\t\t\tFROM kine\n\t\t\tINNER JOIN (SELECT MAX(id) AS id FROM kine WHERE name >= ? AND name < ?  GROUP BY name) AS mkv USING (id)\n\t\t\tWHERE (deleted = 0 OR ?)",
+    "\n\t\tSELECT (SELECT MAX(id) AS current_rev FROM kine), COUNT(*)\n\t\tFROM (\n\t\t\tSELECT name FROM kine WHERE name >= ? AND name < ?  GROUP BY name\n\t\t\tHAVING MAX(id) = MAX(CASE WHEN deleted = 0 THEN id END) OR ?\n\t\t) AS counted_keys"
   ]
 }

@@ -49,6 +49,10 @@ def fixture():
 
 def cases():
     return {
+        "watchNearHead": [(31409,)],
+        "watchCaughtUp": [(31429,)],
+        "watchRangeSparse": [("/k/00100", "/k/00115", 19000)],
+        "countSmall": [("/k/00100", "/k/00115", False)],
         "watch": [(0,), (19000,), (100000,)],
         "watchRange": [("/k/00000", "/k/08000", 0), ("/k/00100", "/k/00115", 19000), ("/none", "/nope", 0)],
         "watchKey": [("/k/00001", 0), ("/k/00005", 19000), ("/missing", 0)],
