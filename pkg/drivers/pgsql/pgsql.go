@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"database/sql/driver"
+	"errors"
 	"fmt"
 	"net/url"
 	"os"
@@ -21,6 +22,7 @@ import (
 	"github.com/k3s-io/kine/pkg/drivers/generic"
 	"github.com/k3s-io/kine/pkg/logstructured"
 	"github.com/k3s-io/kine/pkg/logstructured/sqllog"
+	"github.com/k3s-io/kine/pkg/metrics"
 	"github.com/k3s-io/kine/pkg/query"
 	"github.com/k3s-io/kine/pkg/server"
 	"github.com/k3s-io/kine/pkg/tls"
@@ -82,6 +84,14 @@ var (
 		`ALTER TABLE kine ALTER COLUMN name SET DATA TYPE TEXT COLLATE "C" USING name::TEXT COLLATE "C"`,
 	}
 	createDB = `CREATE DATABASE "%s";`
+
+	// insertConflict limits the conflicts ignored by an insert to the ones that indicate
+	// that the key has been modified by someone else. A conflict on the primary key means
+	// that the poll loop filled the revision that was reserved for this row before the row
+	// was written; this must be raised as an error so that the insert can be retried.
+	insertConflict = `ON CONFLICT (name, prev_revision) DO NOTHING`
+	insertBegin    = `BEGIN ISOLATION LEVEL READ COMMITTED`
+	insertCommit   = `COMMIT`
 )
 
 func New(ctx context.Context, wg *sync.WaitGroup, cfg *drivers.Config) (bool, server.Backend, error) {
@@ -131,6 +141,9 @@ func New(ctx context.Context, wg *sync.WaitGroup, cfg *drivers.Config) (bool, se
 	dialect.ListCurrentValSQL = query.New(fmt.Sprintf(listValSQL, ""), opts, "ListCurrentVal")
 	dialect.GetRevisionAfterSQL = query.New(fmt.Sprintf(listSQL, "AND id <= ?"), opts, "GetRevisionAfter")
 	dialect.GetRevisionAfterValSQL = query.New(fmt.Sprintf(listValSQL, "AND id <= ?"), opts, "GetRevisionAfterVal")
+	dialect.InsertSQL = query.New(fmt.Sprintf(generic.InsertFmt, opts.ConflictPre, opts.IntegerType, insertConflict), opts, "Insert")
+	dialect.InsertReturningSQL = dialect.InsertSQL.Appendf("RETURNING id")
+	dialect.InsertFunc = insertFunc(dialect)
 	dialect.FillRetryDuration = time.Millisecond + 5
 	dialect.InsertRetry = func(err error) bool {
 		if err, ok := err.(*pgconn.PgError); ok && err.Code == pgerrcode.UniqueViolation && err.ConstraintName == "kine_pkey" {
@@ -165,6 +178,68 @@ func New(ctx context.Context, wg *sync.WaitGroup, cfg *drivers.Config) (bool, se
 	}
 
 	return true, logstructured.New(sqllog.New(dialect, wg, cfg)), nil
+}
+
+// insertFunc returns a function that runs an insert within its own read-committed
+// transaction. The statements that begin and commit the transaction are sent to the
+// server along with the insert, so that the whole transaction takes a single network
+// round trip, and the connection is not held idle in a transaction between statements.
+func insertFunc(d *generic.Generic) generic.InsertFunc {
+	return func(ctx context.Context, insert *query.Named, args ...any) (id int64, err error) {
+		filled := insert.Fill(args)
+		logrus.Tracef("TX QUERY ROW: %s", filled)
+		startTime := time.Now()
+		defer func() {
+			metrics.ObserveSQL(startTime, d.ErrCode(err), 0, filled)
+		}()
+
+		conn, err := d.DB.Conn(ctx)
+		if err != nil {
+			return 0, err
+		}
+		defer conn.Close()
+
+		inserted := false
+		err = conn.Raw(func(driverConn any) error {
+			stdConn, ok := driverConn.(*stdlib.Conn)
+			if !ok {
+				return fmt.Errorf("unsupported driver connection type %T", driverConn)
+			}
+			pgxConn := stdConn.Conn()
+
+			batch := &pgx.Batch{}
+			batch.Queue(insertBegin)
+			batch.Queue(insert.Query, args...).QueryRow(func(row pgx.Row) error {
+				if err := row.Scan(&id); err != nil {
+					if errors.Is(err, pgx.ErrNoRows) {
+						return nil
+					}
+					return err
+				}
+				inserted = true
+				return nil
+			})
+			batch.Queue(insertCommit)
+			err := pgxConn.SendBatch(ctx, batch).Close()
+
+			// The server skips the rest of the batch when a statement fails, which leaves
+			// the transaction open. It must be ended before the connection is reused.
+			if !pgxConn.IsClosed() && pgxConn.PgConn().TxStatus() != 'I' {
+				if _, rerr := pgxConn.Exec(ctx, "ROLLBACK"); rerr != nil {
+					pgxConn.Close(ctx)
+					err = errors.Join(err, rerr)
+				}
+			}
+			return err
+		})
+		if err != nil {
+			return 0, err
+		}
+		if !inserted {
+			return 0, sql.ErrNoRows
+		}
+		return id, nil
+	}
 }
 
 func setup(db *sql.DB) error {

@@ -112,10 +112,7 @@ func (t *Tx) Insert(ctx context.Context, key string, created, deleted bool, prev
 		}()
 	}
 
-	createInt := boolToInt(created)
-	deleteInt := boolToInt(deleted)
-	opBits := createInt<<1 | deleteInt
-	cols := []any{opBits, previousRevision, key, createInt, deleteInt, previousRevision, ttl, value, key, previousRevision}
+	cols := insertArgs(key, created, deleted, previousRevision, ttl, value)
 
 	if t.d.LastInsertID {
 		res, err := t.execute(ctx, t.d.InsertSQL, cols...)
@@ -132,7 +129,12 @@ func (t *Tx) Insert(ctx context.Context, key string, created, deleted bool, prev
 		return res.LastInsertId()
 	}
 
-	return retryInsert(ctx, t.queryRow, t.d.InsertRetry, t.d.InsertReturningSQL, cols...)
+	return retryInsert(ctx, t.insertReturning, t.d.InsertRetry, t.d.InsertReturningSQL, cols...)
+}
+
+func (t *Tx) insertReturning(ctx context.Context, sql *query.Named, args ...any) (id int64, err error) {
+	err = t.queryRow(ctx, sql, args...).Scan(&id)
+	return id, err
 }
 
 func (t *Tx) query(ctx context.Context, sql *query.Named, args ...any) (result *sql.Rows, err error) {
