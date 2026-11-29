@@ -49,20 +49,11 @@ def fixture():
 
 def cases():
     return {
-        "watchNearHead": [(31409,)],
-        "watchCaughtUp": [(31429,)],
-        "watchRangeSparse": [("/k/00100", "/k/00115", 19000)],
-        "countSmall": [("/k/00100", "/k/00115", False)],
-        "watch": [(0,), (19000,), (100000,)],
-        "watchRange": [("/k/00000", "/k/08000", 0), ("/k/00100", "/k/00115", 19000), ("/none", "/nope", 0)],
-        "watchKey": [("/k/00001", 0), ("/k/00005", 19000), ("/missing", 0)],
-        "get": [(key, deleted) for key in ("/k/00001", "/k/00000", "/k/00007", "/missing") for deleted in (False, True)],
-        "hget": [(key, revision, deleted) for key in ("/k/00001", "/k/00007", "/missing")
-                 for revision in (12000, 1, 17000, 100000) for deleted in (False, True)],
-        "count": [(lo, hi, deleted) for lo, hi in (("/k/00000", "/k/08000"), ("/k/00005", "/k/00010"), ("/none", "/nope"))
-                  for deleted in (False, True)],
-        "hcount": [(lo, hi, revision, deleted) for lo, hi in (("/k/00000", "/k/08000"), ("/none", "/nope"))
-                   for revision in (17000, 1, 100000) for deleted in (False, True)],
+        "unboundedAll": [(31000,), (31429,)],
+        "unboundedRange": [("/k/00100","/k/00115",19000)],
+        "unboundedPoint": [("/k/00005",0)],
+        "smallHistCount": [("/k/00100","/k/00115",17000,False)],
+        "wideHistCount": [("/k/00000","/k/08000",17000,False)],
     }
 
 def measure(engine, db):
@@ -136,7 +127,5 @@ if __name__ == "__main__":
             time.sleep(2)
     try:
         measure(engine, db)
-        from schema_writes import compare_writes_and_indexes
-        compare_writes_and_indexes(db, engine, QUERIES)
     finally:
         db.close()
