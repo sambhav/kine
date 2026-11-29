@@ -1,0 +1,43 @@
+name: Compare SQL read queries
+on:
+  push:
+    branches: [bench/cross-driver-query-comparison]
+permissions:
+  contents: read
+jobs:
+  measure:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        engine: [sqlite, postgres, mysql, mariadb, cockroach]
+    env:
+      ENGINE: ${{ matrix.engine }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Prepare disposable database
+        shell: bash
+        run: |
+          pass=$(openssl rand -hex 16)
+          echo "::add-mask::$pass"
+          echo "BENCH_PASSWORD=$pass" >> "$GITHUB_ENV"
+          case "$ENGINE" in
+            mysql)
+              docker run -d --name bench -p 127.0.0.1:33306:3306 -e MYSQL_ROOT_PASSWORD="$pass" -e MYSQL_ROOT_HOST=% -e MYSQL_DATABASE=bench mysql:8.4 ;;
+            mariadb)
+              docker run -d --name bench -p 127.0.0.1:33306:3306 -e MARIADB_ROOT_PASSWORD="$pass" -e MARIADB_ROOT_HOST=% -e MARIADB_DATABASE=bench mariadb:11.4 ;;
+            cockroach)
+              docker run -d --name bench -p 127.0.0.1:26257:26257 cockroachdb/cockroach:v25.4.0 start-single-node --insecure ;;
+            postgres)
+              docker run -d --name bench -p 127.0.0.1:55432:5432 -e POSTGRES_PASSWORD="$pass" postgres:17 ;;
+          esac
+          python3 -m venv /tmp/kine-query-bench
+          case "$ENGINE" in
+            mysql|mariadb) /tmp/kine-query-bench/bin/pip install 'PyMySQL[rsa]==1.1.2' ;;
+            postgres|cockroach) /tmp/kine-query-bench/bin/pip install 'psycopg2-binary==2.9.10' ;;
+          esac
+      - name: Compare exact rows and collect paired medians
+        run: /tmp/kine-query-bench/bin/python hack/cross-driver-queries/measure.py "$ENGINE"

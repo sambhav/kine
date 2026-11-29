@@ -1,0 +1,28 @@
+{
+  "mysql": [
+    "CREATE TABLE IF NOT EXISTS kine\n\t\t\t(\n\t\t\t\tid BIGINT UNSIGNED AUTO_INCREMENT,\n\t\t\t\tname VARCHAR(630) CHARACTER SET ascii,\n\t\t\t\tcreated INTEGER,\n\t\t\t\tdeleted INTEGER,\n\t\t\t\tcreate_revision BIGINT UNSIGNED,\n\t\t\t\tprev_revision BIGINT UNSIGNED,\n\t\t\t\tlease INTEGER,\n\t\t\t\tvalue MEDIUMBLOB,\n\t\t\t\told_value MEDIUMBLOB,\n\t\t\t\tPRIMARY KEY (id)\n\t\t\t);",
+    "CREATE INDEX kine_name_index ON kine (name)",
+    "CREATE INDEX kine_name_id_index ON kine (name,id)",
+    "CREATE INDEX kine_id_deleted_index ON kine (id,deleted)",
+    "CREATE INDEX kine_prev_revision_index ON kine (prev_revision)",
+    "CREATE UNIQUE INDEX kine_name_prev_revision_uindex ON kine (name, prev_revision)"
+  ],
+  "postgres": [
+    "CREATE TABLE IF NOT EXISTS kine\n \t\t\t(\n\t\t\t\tid BIGSERIAL PRIMARY KEY,\n\t\t\t\tname text COLLATE \"C\",\n\t\t\t\tcreated INTEGER,\n\t\t\t\tdeleted INTEGER,\n\t\t\t\tcreate_revision BIGINT,\n\t\t\t\tprev_revision BIGINT,\n \t\t\t\tlease INTEGER,\n \t\t\t\tvalue bytea,\n \t\t\t\told_value bytea\n \t\t\t);",
+    "CREATE INDEX IF NOT EXISTS kine_name_index ON kine (name)",
+    "CREATE INDEX IF NOT EXISTS kine_name_id_index ON kine (name,id)",
+    "CREATE INDEX IF NOT EXISTS kine_id_deleted_index ON kine (id,deleted)",
+    "CREATE INDEX IF NOT EXISTS kine_prev_revision_index ON kine (prev_revision)",
+    "CREATE UNIQUE INDEX IF NOT EXISTS kine_name_prev_revision_uindex ON kine (name, prev_revision)",
+    "CREATE INDEX IF NOT EXISTS kine_list_query_index on kine(name, id DESC, deleted)"
+  ],
+  "sqlite": [
+    "CREATE TABLE IF NOT EXISTS kine\n\t\t\t(\n\t\t\t\tid INTEGER PRIMARY KEY AUTOINCREMENT,\n\t\t\t\tname TEXT,\n\t\t\t\tcreated INTEGER,\n\t\t\t\tdeleted INTEGER,\n\t\t\t\tcreate_revision INTEGER,\n\t\t\t\tprev_revision INTEGER,\n\t\t\t\tlease INTEGER,\n\t\t\t\tvalue BLOB,\n\t\t\t\told_value BLOB\n\t\t\t)",
+    "CREATE INDEX IF NOT EXISTS kine_name_index ON kine (name)",
+    "CREATE INDEX IF NOT EXISTS kine_name_id_index ON kine (name,id)",
+    "CREATE INDEX IF NOT EXISTS kine_id_deleted_index ON kine (id,deleted)",
+    "CREATE INDEX IF NOT EXISTS kine_prev_revision_index ON kine (prev_revision)",
+    "CREATE UNIQUE INDEX IF NOT EXISTS kine_name_prev_revision_uindex ON kine (name, prev_revision)",
+    "CREATE INDEX IF NOT EXISTS kine_id_compact_rev_key_with_prev_revision_index ON kine(id, name, prev_revision) WHERE name != 'compact_rev_key' AND prev_revision != 0"
+  ]
+}
