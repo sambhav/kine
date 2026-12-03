@@ -73,7 +73,7 @@ jobs:
       - name: PostgreSQL regression and query fixture
         if: matrix.engine == 'postgres'
         run: |
-          ./bin/pgsql-driver-check -test.v -test.run '^(TestPostgres(RevisionReads|AppendAfterNullCreateRevision)|TestFillAtWrittenRevision|TestConcurrentPutPrevKV)
+          ./bin/pgsql-driver-check -test.v -test.run '^(TestPostgres(RevisionReads|AppendAfterNullCreateRevision)|TestFillAtWrittenRevision|TestConcurrentPutPrevKV)$' -test.timeout 5m
       - name: Kubernetes etcd3 storage suite
         run: |
           test -x ./bin/apiserver/etcd3.test
@@ -81,6 +81,3 @@ jobs:
             "$testbin" -test.failfast -test.count 1 -test.parallel 1 -test.timeout 15m > /tmp/storage.log 2>&1 || { tail -100 /tmp/storage.log; exit 1; }
             tail -5 /tmp/storage.log
           done
- -test.timeout 5m
-      - name: Kubernetes etcd3 storage suite
-        run: ./bin/etcd3.test -test.failfast -test.count 1 -test.parallel 1 -test.timeout 15m > /tmp/storage.log 2>&1 || { tail -100 /tmp/storage.log; exit 1; }
