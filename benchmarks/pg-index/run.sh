@@ -1,14 +1,16 @@
 #!/usr/bin/env bash
 set -euo pipefail
 export PGPASSWORD=postgres PGHOST=127.0.0.1 PGUSER=postgres
-base=91acbf27ec8926ceb9497969662572f46326b4b3
-candidate=6421291068faaa6f37570c86d1c06b0f63934234
+base=bedbed5a6d4ceefeb749d11554db991c116bdac3
+candidate=c66ff8b406df069c806c367682191b9c5d398e7d
 dir=$(mktemp -d)
 git worktree add --detach "$dir/base" "$base"
 git worktree add --detach "$dir/candidate" "$candidate"
 (cd "$dir/base"; go build -o "$dir/base-kine" .)
 (cd "$dir/candidate"; go build -o "$dir/candidate-kine" .)
-go build -o "$dir/bench" ./benchmarks/pg-index
+mkdir -p "$dir/base/benchmarks/pg-index"
+cp benchmarks/pg-index/main.go "$dir/base/benchmarks/pg-index/"
+(cd "$dir/base"; go build -o "$dir/bench" ./benchmarks/pg-index)
 mkdir -p results
 psql -X -d postgres -c 'SELECT version(); SHOW fsync; SHOW synchronous_commit; SHOW full_page_writes;'
 for round in 1 2 3 4 5; do
@@ -25,7 +27,7 @@ for round in 1 2 3 4 5; do
     test "$count" = "$expected"
     psql -X -d "$db" -c 'CHECKPOINT'
     start=$(psql -XAt -d "$db" -c 'SELECT pg_current_wal_insert_lsn()')
-    "$dir/bench" | tee "results/$db.metrics"
+    "$dir/bench" | tee "results/$db.metrics" || { cat "results/$db.kine.log"; exit 1; }
     psql -XAt -d "$db" -c "SELECT 'METRIC wal_bytes '||pg_wal_lsn_diff(pg_current_wal_insert_lsn(),'$start'); SELECT 'METRIC index_bytes '||pg_indexes_size('kine');" | tee -a "results/$db.metrics"
     psql -X -d "$db" -c 'ANALYZE kine'
     psql -X -d "$db" >"results/$db.plans" <<'SQL'
