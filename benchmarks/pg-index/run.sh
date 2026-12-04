@@ -28,12 +28,18 @@ for round in 1 2 3 4 5; do
     psql -X -d "$db" -c 'CHECKPOINT'
     start=$(psql -XAt -d "$db" -c 'SELECT pg_current_wal_insert_lsn()')
     "$dir/bench" | tee "results/$db.metrics" || { cat "results/$db.kine.log"; exit 1; }
+    target=$(awk '/^COMPACT_TARGET / {print $2}' "results/$db.metrics")
+    actual=$(psql -XAt -d "$db" -c "SELECT COALESCE(MAX(prev_revision),0) FROM kine WHERE name='compact_rev_key'")
+    test "$actual" -ge "$target"
+    remaining=$(psql -XAt -d "$db" -c "SELECT count(*) FROM kine WHERE name LIKE '/registry/bench/%' AND created=1")
+    test "$remaining" -lt 4096
+    echo "COMPACTION verified target=$target actual=$actual remaining_create_rows=$remaining"
     psql -XAt -d "$db" -c "SELECT 'METRIC wal_bytes '||pg_wal_lsn_diff(pg_current_wal_insert_lsn(),'$start'); SELECT 'METRIC index_bytes '||pg_indexes_size('kine');" | tee -a "results/$db.metrics"
     psql -X -d "$db" -c 'ANALYZE kine'
     psql -X -d "$db" >"results/$db.plans" <<'SQL'
-EXPLAIN (ANALYZE, BUFFERS) SELECT max(id) FROM kine WHERE name='/registry/bench/00/000000';
+EXPLAIN (ANALYZE, BUFFERS) SELECT max(id) FROM kine WHERE name='/registry/bench/00/002048';
 EXPLAIN (ANALYZE, BUFFERS) SELECT DISTINCT ON(name) name,id,deleted FROM kine WHERE name >= '/registry/bench/00/' AND name < '/registry/bench/01/' ORDER BY name,id DESC;
-EXPLAIN (ANALYZE, BUFFERS) SELECT * FROM kine WHERE name='/registry/bench/00/000000' AND id>0 ORDER BY id;
+EXPLAIN (ANALYZE, BUFFERS) SELECT * FROM kine WHERE name='/registry/bench/00/002048' AND id>0 ORDER BY id;
 EXPLAIN (ANALYZE, BUFFERS) SELECT prev_revision FROM kine WHERE name!='compact_rev_key' AND prev_revision!=0 AND id>100 AND id<=1100;
 EXPLAIN (ANALYZE, BUFFERS) SELECT max(prev_revision) FROM kine WHERE name='compact_rev_key';
 SQL

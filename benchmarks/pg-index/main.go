@@ -33,11 +33,12 @@ func main(){
  phase("get_ops_s",n,16,func(i int){r,e:=c.Get(ctx,key(i));must(e);check(len(r.Kvs)==1 && string(r.Kvs[0].Value)==string(vals[i])+"x");rev[i]=r.Kvs[0].ModRevision})
  phase("range_ops_s",256,4,func(i int){r,e:=c.Get(ctx,fmt.Sprintf("/registry/bench/%02d/",i%32),clientv3.WithPrefix());must(e);check(len(r.Kvs)==n/32)})
  phase("count_ops_s",256,4,func(i int){r,e:=c.Get(ctx,fmt.Sprintf("/registry/bench/%02d/",i%32),clientv3.WithPrefix(),clientv3.WithCountOnly());must(e);check(r.Count==n/32)})
- t:=time.Now(); seen:=0
+ t:=time.Now(); seen:=0; var watchedRev int64
  wctx,wcancel:=context.WithTimeout(ctx,90*time.Second);defer wcancel()
- for r:=range c.Watch(wctx,"/registry/bench/",clientv3.WithPrefix(),clientv3.WithRev(before.Header.Revision+1),clientv3.WithPrevKV()){must(r.Err());seen+=len(r.Events);if seen>=2*n{break}}
+ for r:=range c.Watch(wctx,"/registry/bench/",clientv3.WithPrefix(),clientv3.WithRev(before.Header.Revision+1),clientv3.WithPrevKV()){must(r.Err());seen+=len(r.Events);for _, event:=range r.Events {if event.Kv.ModRevision>watchedRev {watchedRev=event.Kv.ModRevision}};if seen>=2*n{break}}
  check(seen==2*n);fmt.Printf("METRIC watch_events_s %.3f\n",float64(seen)/time.Since(t).Seconds())
  phase("delete_ops_s",n/4,8,func(i int){r,e:=c.Txn(ctx).If(clientv3.Compare(clientv3.ModRevision(key(i)),"=",rev[i])).Then(clientv3.OpDelete(key(i))).Else(clientv3.OpGet(key(i))).Commit();must(e);if !r.Succeeded || len(r.Responses)!=1 || r.Responses[0].GetResponseDeleteRange()==nil || r.Responses[0].GetResponseDeleteRange().Deleted!=1 {panic(fmt.Sprintf("delete key %s rev %d: %+v",key(i),rev[i],r))}})
  r,e:=c.Get(ctx,"/registry/bench/",clientv3.WithPrefix(),clientv3.WithCountOnly());must(e);check(r.Count==n-n/4)
- t=time.Now();_,e=c.Compact(ctx,r.Header.Revision);must(e);fmt.Printf("METRIC compact_request_ms %.3f\n",float64(time.Since(t).Microseconds())/1000)
+ // Use a revision already observed by the watch and leave headroom for Kine's retention window.
+ target:=watchedRev-256;check(target>before.Header.Revision && target<r.Header.Revision);t=time.Now();_,e=c.Compact(ctx,target);must(e);fmt.Printf("METRIC compact_request_ms %.3f\n",float64(time.Since(t).Microseconds())/1000);fmt.Printf("COMPACT_TARGET %d\n",target)
 }
