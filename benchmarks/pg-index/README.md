@@ -1,0 +1,3 @@
+# PostgreSQL index-only comparison
+
+Run from this branch with an isolated local PostgreSQL instance (port 5432, postgres/postgres) or use the fork-only Actions workflow. Do not run against production. Baseline and candidate commits are pinned in run.sh. Five alternating runs per version, fresh databases, 16 concurrent writers, 4,096 deterministic 1 KiB values. Verify every create, CAS, GET, list, count, historical watch, delete and compaction API response. Record WAL and total index size; sample query plans and per-index counters. Compaction request time is not proof of physical compaction completion. Compare medians and raw runs; no universal claim that an index is never selected.

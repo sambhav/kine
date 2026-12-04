@@ -1,0 +1,43 @@
+package main
+
+import (
+ "context"
+ "fmt"
+ "os"
+ "sync"
+ "time"
+ "math/rand"
+ clientv3 "go.etcd.io/etcd/client/v3"
+)
+
+const n=4096
+func must(err error) { if err!=nil {panic(err)} }
+func check(b bool) { if !b {panic("unexpected response")} }
+func key(i int) string {return fmt.Sprintf("/registry/bench/%02d/%06d",i%32,i)}
+func phase(label string, count int, workers int, f func(int)) {
+ t:=time.Now(); var wg sync.WaitGroup
+ for w:=0;w<workers;w++ {wg.Add(1);go func(w int){defer wg.Done();for i:=w;i<count;i+=workers{f(i)}}(w)}
+ wg.Wait()
+ fmt.Printf("METRIC %s %.3f\n",label,float64(count)/time.Since(t).Seconds())
+}
+func main(){
+ c,e:=clientv3.New(clientv3.Config{Endpoints:[]string{"127.0.0.1:2379"},DialTimeout:5*time.Second});must(e);defer c.Close()
+ ctx,cancel:=context.WithTimeout(context.Background(),5*time.Minute);defer cancel()
+ for i:=0;;i++ {_,e=c.Get(ctx,"/ready");if e==nil{break};if i>30{panic(e)};time.Sleep(time.Second)}
+ if len(os.Args)>1 && os.Args[1]=="ready" {return}
+ vals:=make([][]byte,n); rev:=make([]int64,n)
+ rng:=rand.New(rand.NewSource(7));for i:=range vals{vals[i]=make([]byte,1024);_,e=rng.Read(vals[i]);must(e)}
+ before,e:=c.Get(ctx,"/registry/bench/",clientv3.WithPrefix(),clientv3.WithCountOnly());must(e);check(before.Count==0)
+ phase("create_ops_s",n,16,func(i int){r,e:=c.Txn(ctx).If(clientv3.Compare(clientv3.Version(key(i)),"=",0)).Then(clientv3.OpPut(key(i),string(vals[i]))).Commit();must(e);check(r.Succeeded);rev[i]=r.Header.Revision})
+ phase("cas_ops_s",n,16,func(i int){r,e:=c.Txn(ctx).If(clientv3.Compare(clientv3.ModRevision(key(i)),"=",rev[i])).Then(clientv3.OpPut(key(i),string(vals[i])+"x")).Commit();must(e);check(r.Succeeded)})
+ phase("get_ops_s",n,16,func(i int){r,e:=c.Get(ctx,key(i));must(e);check(len(r.Kvs)==1 && string(r.Kvs[0].Value)==string(vals[i])+"x")})
+ phase("range_ops_s",256,4,func(i int){r,e:=c.Get(ctx,fmt.Sprintf("/registry/bench/%02d/",i%32),clientv3.WithPrefix());must(e);check(len(r.Kvs)==n/32)})
+ phase("count_ops_s",256,4,func(i int){r,e:=c.Get(ctx,fmt.Sprintf("/registry/bench/%02d/",i%32),clientv3.WithPrefix(),clientv3.WithCountOnly());must(e);check(r.Count==n/32)})
+ t:=time.Now(); seen:=0
+ wctx,wcancel:=context.WithTimeout(ctx,90*time.Second);defer wcancel()
+ for r:=range c.Watch(wctx,"/registry/bench/",clientv3.WithPrefix(),clientv3.WithRev(before.Header.Revision+1),clientv3.WithPrevKV()){must(r.Err());seen+=len(r.Events);if seen>=2*n{break}}
+ check(seen==2*n);fmt.Printf("METRIC watch_events_s %.3f\n",float64(seen)/time.Since(t).Seconds())
+ phase("delete_ops_s",n/4,8,func(i int){r,e:=c.Delete(ctx,key(i));must(e);check(r.Deleted==1)})
+ r,e:=c.Get(ctx,"/registry/bench/",clientv3.WithPrefix(),clientv3.WithCountOnly());must(e);check(r.Count==n-n/4)
+ t=time.Now();_,e=c.Compact(ctx,r.Header.Revision);must(e);fmt.Printf("METRIC compact_request_ms %.3f\n",float64(time.Since(t).Microseconds())/1000)
+}
