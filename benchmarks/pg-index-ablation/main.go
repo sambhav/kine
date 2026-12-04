@@ -4,14 +4,20 @@ import (
  "context"
  "fmt"
  "os"
+ "strconv"
  "sync"
  "time"
  "math/rand"
  clientv3 "go.etcd.io/etcd/client/v3"
 )
 
-const n=8192
-const updates=4
+func setting(name string, fallback int) int {
+ s:=os.Getenv(name); if s=="" {return fallback}; v,e:=strconv.Atoi(s); if e!=nil || v<=0 {panic("invalid "+name)}; return v
+}
+var n=setting("BENCH_KEYS",8192)
+var updates=setting("BENCH_UPDATES",4)
+var deletePercent=setting("BENCH_DELETE_PERCENT",25)
+var deletes=n*deletePercent/100
 var resources=[]string{"pods","configmaps","deployments","leases","events","widgets.example.io"}
 func prefix(i int) string { return fmt.Sprintf("/registry/bench/%s/namespace-%02d/",resources[i%len(resources)],(i/len(resources))%16) }
 func expectedInPrefix(i int) int { bucket:=i%(len(resources)*16); return (n-1-bucket)/(len(resources)*16)+1 }
@@ -26,6 +32,7 @@ func phase(label string, count int, workers int, f func(int)) {
  fmt.Printf("METRIC %s %.3f\n",label,float64(count)/time.Since(t).Seconds()*map[bool]float64{true:float64(updates),false:1}[label=="cas_ops_s"])
 }
 func main(){
+ check(n>=8192 && deletePercent<=50 && deletes>0)
  c,e:=clientv3.New(clientv3.Config{Endpoints:[]string{"127.0.0.1:2379"},DialTimeout:5*time.Second,MaxCallRecvMsgSize:256*1024*1024});must(e);defer c.Close()
  ctx,cancel:=context.WithTimeout(context.Background(),15*time.Minute);defer cancel()
  for i:=0;;i++ {_,e=c.Get(ctx,"/ready");if e==nil{break};if i>30{panic(e)};time.Sleep(time.Second)}
@@ -44,8 +51,8 @@ func main(){
  check(seen==(1+updates)*n);fmt.Printf("METRIC watch_events_s %.3f\n",float64(seen)/time.Since(t).Seconds());wcancel()
  phase("paged_list_ops_s",192,4,func(i int){start:=prefix(i); end:=clientv3.GetPrefixRangeEnd(start); total:=0; for {r,e:=c.Get(ctx,start,clientv3.WithRange(end),clientv3.WithLimit(32),clientv3.WithRev(watchedRev));must(e);total+=len(r.Kvs);if !r.More{break};check(len(r.Kvs)>0);start=string(r.Kvs[len(r.Kvs)-1].Key)+"\x00"};check(total==expectedInPrefix(i))})
  phase("historical_get_ops_s",n,16,func(i int){r,e:=c.Get(ctx,key(i),clientv3.WithRev(watchedRev));must(e);check(len(r.Kvs)==1&&string(r.Kvs[0].Value)==string(vals[i])+fmt.Sprint(updates-1))})
- phase("delete_ops_s",n/4,8,func(i int){r,e:=c.Txn(ctx).If(clientv3.Compare(clientv3.ModRevision(key(i)),"=",rev[i])).Then(clientv3.OpDelete(key(i))).Else(clientv3.OpGet(key(i))).Commit();must(e);if !r.Succeeded || len(r.Responses)!=1 || r.Responses[0].GetResponseDeleteRange()==nil || r.Responses[0].GetResponseDeleteRange().Deleted!=1 {panic(fmt.Sprintf("delete key %s rev %d: %+v",key(i),rev[i],r))}})
- r,e:=c.Get(ctx,"/registry/bench/",clientv3.WithPrefix(),clientv3.WithCountOnly());must(e);check(r.Count==n-n/4)
+ phase("delete_ops_s",deletes,8,func(i int){r,e:=c.Txn(ctx).If(clientv3.Compare(clientv3.ModRevision(key(i)),"=",rev[i])).Then(clientv3.OpDelete(key(i))).Else(clientv3.OpGet(key(i))).Commit();must(e);if !r.Succeeded || len(r.Responses)!=1 || r.Responses[0].GetResponseDeleteRange()==nil || r.Responses[0].GetResponseDeleteRange().Deleted!=1 {panic(fmt.Sprintf("delete key %s rev %d: %+v",key(i),rev[i],r))}})
+ r,e:=c.Get(ctx,"/registry/bench/",clientv3.WithPrefix(),clientv3.WithCountOnly());must(e);check(r.Count==int64(n-deletes))
  // Use a revision already observed by the watch and leave headroom for Kine's retention window.
  target:=watchedRev-n/4;check(target>before.Header.Revision && target<r.Header.Revision);t=time.Now();_,e=c.Compact(ctx,target);must(e);fmt.Printf("METRIC compact_request_ms %.3f\n",float64(time.Since(t).Microseconds())/1000);fmt.Printf("COMPACT_TARGET %d\n",target)
 }

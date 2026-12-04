@@ -37,12 +37,16 @@ jobs:
   bench:
     needs: smoke
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 75
     strategy:
       fail-fast: false
       matrix:
         postgres: ['15', '17', '18']
-        variant: [prev, name, name_id, id_deleted, list, partial_deleted, list_include, all_three]
+        variant: [prev, name_id, prev_name_id, all_three]
+        workload: [standard, churn]
+        exclude:
+          - variant: all_three
+            workload: churn
     services:
       postgres:
         image: postgres:${{ matrix.postgres }}
@@ -62,9 +66,14 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
-      - run: bash benchmarks/pg-index-ablation/run.sh "${{ matrix.variant }}" 5
+      - name: Benchmark six balanced pairs
+        env:
+          BENCH_KEYS: ${{ matrix.workload == 'churn' && '32768' || '8192' }}
+          BENCH_UPDATES: ${{ matrix.workload == 'churn' && '8' || '4' }}
+          BENCH_DELETE_PERCENT: ${{ matrix.workload == 'churn' && '50' || '25' }}
+        run: bash benchmarks/pg-index-ablation/run.sh "${{ matrix.variant }}" 6
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: pg-${{ matrix.postgres }}-${{ matrix.variant }}-results
+          name: pg-${{ matrix.postgres }}-${{ matrix.variant }}-${{ matrix.workload }}-results
           path: results/

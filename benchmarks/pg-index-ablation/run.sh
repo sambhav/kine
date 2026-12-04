@@ -4,6 +4,11 @@ export PGPASSWORD=postgres PGHOST=127.0.0.1 PGUSER=postgres
 base=bedbed5a6d4ceefeb749d11554db991c116bdac3
 variant_name=${1:?index variant required}
 rounds=${2:-5}
+keys=${BENCH_KEYS:-8192}
+updates=${BENCH_UPDATES:-4}
+delete_percent=${BENCH_DELETE_PERCENT:-25}
+export BENCH_KEYS="$keys" BENCH_UPDATES="$updates" BENCH_DELETE_PERCENT="$delete_percent"
+echo "WORKLOAD keys=$keys updates=$updates delete_percent=$delete_percent"
 dir=$(mktemp -d)
 git worktree add --detach "$dir/base" "$base"
 (cd "$dir/base"; go build -o "$dir/base-kine" .)
@@ -29,6 +34,7 @@ for round in $(seq 1 "$rounds"); do
         prev) ddl='DROP INDEX kine_prev_revision_index'; expected=6 ;;
         name) ddl='DROP INDEX kine_name_index'; expected=6 ;;
         name_id) ddl='DROP INDEX kine_name_id_index'; expected=6 ;;
+        prev_name_id) ddl='DROP INDEX kine_prev_revision_index, kine_name_id_index'; expected=5 ;;
         id_deleted) ddl='DROP INDEX kine_id_deleted_index'; expected=6 ;;
         list) ddl='DROP INDEX kine_list_query_index'; expected=6 ;;
         partial_deleted) ddl='DROP INDEX kine_id_deleted_index; CREATE INDEX kine_deleted_partial ON kine(id) WHERE deleted != 0' ;;
@@ -48,7 +54,7 @@ for round in $(seq 1 "$rounds"); do
     actual=$(psql -XAt -d "$db" -c "SELECT COALESCE(MAX(prev_revision),0) FROM kine WHERE name='compact_rev_key'")
     test "$actual" -ge "$target"
     remaining=$(psql -XAt -d "$db" -c "SELECT count(*) FROM kine WHERE name LIKE '/registry/bench/%' AND created=1")
-    test "$remaining" -lt 8192
+    test "$remaining" -lt "$keys"
     echo "COMPACTION verified target=$target actual=$actual remaining_create_rows=$remaining"
     psql -XAt -d "$db" -c "SELECT 'METRIC wal_bytes '||pg_wal_lsn_diff(pg_current_wal_insert_lsn(),'$start'); SELECT 'METRIC index_bytes '||pg_indexes_size('kine');" | tee -a "results/$db.metrics"
     psql -X -d "$db" -c 'ANALYZE kine'
@@ -68,24 +74,29 @@ SQL
     sleep 2
     psql -X -d "$db" -c "SELECT indexrelname,idx_scan,idx_tup_read,pg_relation_size(indexrelid) AS bytes FROM pg_stat_user_indexes WHERE relname='kine' ORDER BY indexrelname" | tee "results/$db.indexes"
     kill "$pid"; wait "$pid" || true; trap - EXIT
+    dropdb "$db"
   done
 done
 ROUNDS="$rounds" python3 - <<'PY' | tee results/summary.md
 import os, pathlib, statistics
 data={}
-for f in pathlib.Path('results').glob('*.metrics'):
- variant=f.stem.split('_')[1]
+paired={}
+for f in sorted(pathlib.Path('results').glob('*.metrics')):
+ _,variant,round_id=f.stem.split('_')
  for line in f.read_text().splitlines():
   if line.startswith('METRIC '):
    _, key, value=line.split()
    data.setdefault((variant,key),[]).append(float(value))
-print('| Metric | Baseline median | Candidate median | Change | Baseline min–max | Candidate min–max |')
-print('|---|---:|---:|---:|---:|---:|')
+   paired.setdefault(key,{}).setdefault(round_id,{})[variant]=float(value)
+print('| Metric | Baseline median | Candidate median | Change | Baseline min–max | Candidate min–max | Median paired change | Paired min–max |')
+print('|---|---:|---:|---:|---:|---:|---:|---:|')
 for _, key in sorted(k for k in data if k[0]=='base'):
  a,b=data['base',key],data['candidate',key]
  assert len(a)==len(b)==int(os.environ["ROUNDS"])
  x,y=statistics.median(a),statistics.median(b)
- print(f'| {key} | {x:,.2f} | {y:,.2f} | {(y/x-1)*100:+.2f}% | {min(a):,.2f}–{max(a):,.2f} | {min(b):,.2f}–{max(b):,.2f} |')
+ changes=[(p['candidate']/p['base']-1)*100 for p in paired[key].values()]
+ assert len(changes)==int(os.environ['ROUNDS'])
+ print(f'| {key} | {x:,.2f} | {y:,.2f} | {(y/x-1)*100:+.2f}% | {min(a):,.2f}–{max(a):,.2f} | {min(b):,.2f}–{max(b):,.2f} | {statistics.median(changes):+.2f}% | {min(changes):+.2f}%–{max(changes):+.2f}% |')
  print('',end='')
 PY
 cat results/summary.md >> "$GITHUB_STEP_SUMMARY"
