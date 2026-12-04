@@ -54,5 +54,5 @@ func main(){
  phase("delete_ops_s",deletes,8,func(i int){r,e:=c.Txn(ctx).If(clientv3.Compare(clientv3.ModRevision(key(i)),"=",rev[i])).Then(clientv3.OpDelete(key(i))).Else(clientv3.OpGet(key(i))).Commit();must(e);if !r.Succeeded || len(r.Responses)!=1 || r.Responses[0].GetResponseDeleteRange()==nil || r.Responses[0].GetResponseDeleteRange().Deleted!=1 {panic(fmt.Sprintf("delete key %s rev %d: %+v",key(i),rev[i],r))}})
  r,e:=c.Get(ctx,"/registry/bench/",clientv3.WithPrefix(),clientv3.WithCountOnly());must(e);check(r.Count==int64(n-deletes))
  // Use a revision already observed by the watch and leave headroom for Kine's retention window.
- target:=watchedRev-n/4;check(target>before.Header.Revision && target<r.Header.Revision);t=time.Now();_,e=c.Compact(ctx,target);must(e);fmt.Printf("METRIC compact_request_ms %.3f\n",float64(time.Since(t).Microseconds())/1000);fmt.Printf("COMPACT_TARGET %d\n",target)
+ target:=watchedRev-int64(n/4);check(target>before.Header.Revision && target<r.Header.Revision);t=time.Now();_,e=c.Compact(ctx,target);must(e);fmt.Printf("METRIC compact_request_ms %.3f\n",float64(time.Since(t).Microseconds())/1000);fmt.Printf("COMPACT_TARGET %d\n",target)
 }
