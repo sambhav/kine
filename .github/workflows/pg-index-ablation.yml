@@ -8,7 +8,7 @@ permissions:
 jobs:
   smoke:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 25
     services:
       postgres:
         image: postgres:17
@@ -29,10 +29,14 @@ jobs:
         with:
           go-version-file: go.mod
       - run: bash benchmarks/pg-index-ablation/run.sh prev 1
+        env:
+          BENCH_KEYS: '32768'
+          BENCH_UPDATES: '8'
+          BENCH_DELETE_PERCENT: '50'
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: smoke-pg17-prev
+          name: smoke-pg17-prev-churn
           path: results/
   bench:
     needs: smoke
@@ -42,11 +46,8 @@ jobs:
       fail-fast: false
       matrix:
         postgres: ['15', '17', '18']
-        variant: [prev, name_id, prev_name_id, all_three]
-        workload: [standard, churn]
-        exclude:
-          - variant: all_three
-            workload: churn
+        variant: [prev, name_id, prev_name_id]
+        workload: [churn]
     services:
       postgres:
         image: postgres:${{ matrix.postgres }}
