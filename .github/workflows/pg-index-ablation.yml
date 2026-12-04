@@ -6,7 +6,36 @@ on:
 permissions:
   contents: read
 jobs:
+  smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - run: bash benchmarks/pg-index-ablation/run.sh prev 1
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: smoke-pg17-prev
+          path: results/
   bench:
+    needs: smoke
     runs-on: ubuntu-latest
     timeout-minutes: 45
     strategy:

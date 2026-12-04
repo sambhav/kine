@@ -47,22 +47,22 @@ for round in $(seq 1 "$rounds"); do
     target=$(awk '/^COMPACT_TARGET / {print $2}' "results/$db.metrics")
     actual=$(psql -XAt -d "$db" -c "SELECT COALESCE(MAX(prev_revision),0) FROM kine WHERE name='compact_rev_key'")
     test "$actual" -ge "$target"
-    remaining=$(psql -XAt -d "$db" -c "SELECT count(*) FROM kine WHERE name LIKE '/registry/%' AND created=1")
+    remaining=$(psql -XAt -d "$db" -c "SELECT count(*) FROM kine WHERE name LIKE '/registry/bench/%' AND created=1")
     test "$remaining" -lt 8192
     echo "COMPACTION verified target=$target actual=$actual remaining_create_rows=$remaining"
     psql -XAt -d "$db" -c "SELECT 'METRIC wal_bytes '||pg_wal_lsn_diff(pg_current_wal_insert_lsn(),'$start'); SELECT 'METRIC index_bytes '||pg_indexes_size('kine');" | tee -a "results/$db.metrics"
     psql -X -d "$db" -c 'ANALYZE kine'
     psql -X -v ON_ERROR_STOP=1 -d "$db" >"results/$db.plans" <<'SQL'
-EXPLAIN (ANALYZE, BUFFERS) SELECT max(id) FROM kine WHERE name='/registry/pods/namespace-00/object-004608';
-EXPLAIN (ANALYZE, BUFFERS) SELECT DISTINCT ON(name) name,id,deleted FROM kine WHERE name >= '/registry/pods/namespace-00/' AND name < '/registry/pods/namespace-01/' ORDER BY name,id DESC;
-EXPLAIN (ANALYZE, BUFFERS) SELECT * FROM kine WHERE name='/registry/pods/namespace-00/object-004608' AND id>0 ORDER BY id;
+EXPLAIN (ANALYZE, BUFFERS) SELECT max(id) FROM kine WHERE name='/registry/bench/pods/namespace-00/object-004608';
+EXPLAIN (ANALYZE, BUFFERS) SELECT DISTINCT ON(name) name,id,deleted FROM kine WHERE name >= '/registry/bench/pods/namespace-00/' AND name < '/registry/bench/pods/namespace-01/' ORDER BY name,id DESC;
+EXPLAIN (ANALYZE, BUFFERS) SELECT * FROM kine WHERE name='/registry/bench/pods/namespace-00/object-004608' AND id>0 ORDER BY id;
 EXPLAIN (ANALYZE, BUFFERS) SELECT prev_revision FROM kine WHERE name!='compact_rev_key' AND prev_revision!=0 AND id>100 AND id<=1100;
 EXPLAIN (ANALYZE, BUFFERS) SELECT prev_revision FROM kine WHERE name='compact_rev_key' AND prev_revision IS NOT NULL ORDER BY prev_revision DESC LIMIT 1;
-EXPLAIN (ANALYZE, BUFFERS) SELECT max(id) FROM kine WHERE name='/registry/pods/namespace-00/object-004608' AND id<=40000;
-EXPLAIN (ANALYZE, BUFFERS) SELECT count(kine.id) FROM kine INNER JOIN (SELECT max(id) AS id FROM kine WHERE name >= '/registry/pods/namespace-00/' AND name < '/registry/pods/namespace-01/' GROUP BY name) AS mkv USING (id) WHERE deleted=0;
+EXPLAIN (ANALYZE, BUFFERS) SELECT max(id) FROM kine WHERE name='/registry/bench/pods/namespace-00/object-004608' AND id<=40000;
+EXPLAIN (ANALYZE, BUFFERS) SELECT count(kine.id) FROM kine INNER JOIN (SELECT max(id) AS id FROM kine WHERE name >= '/registry/bench/pods/namespace-00/' AND name < '/registry/bench/pods/namespace-01/' GROUP BY name) AS mkv USING (id) WHERE deleted=0;
 EXPLAIN (ANALYZE, BUFFERS) SELECT id FROM kine WHERE deleted!=0 AND id>38000 AND id<=45000;
 EXPLAIN (ANALYZE, BUFFERS) SELECT * FROM kine WHERE id>40000 ORDER BY id LIMIT 500;
-EXPLAIN (ANALYZE, BUFFERS) SELECT DISTINCT ON(name) name,id,deleted FROM kine WHERE name >= '/registry/pods/namespace-00/' AND name < '/registry/pods/namespace-01/' AND id<=40000 ORDER BY name,id DESC LIMIT 32;
+EXPLAIN (ANALYZE, BUFFERS) SELECT DISTINCT ON(name) name,id,deleted FROM kine WHERE name >= '/registry/bench/pods/namespace-00/' AND name < '/registry/bench/pods/namespace-01/' AND id<=40000 ORDER BY name,id DESC LIMIT 32;
 SQL
     cat "results/$db.plans"
     sleep 2
