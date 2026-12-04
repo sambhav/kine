@@ -1,0 +1,41 @@
+name: PostgreSQL index ablation
+on:
+  push:
+    branches: [bench/postgres-index-ablation]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  bench:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        postgres: ['15', '17', '18']
+        variant: [prev, name, name_id, id_deleted, list, partial_deleted, list_include, all_three]
+    services:
+      postgres:
+        image: postgres:${{ matrix.postgres }}
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - run: bash benchmarks/pg-index-ablation/run.sh "${{ matrix.variant }}" 5
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pg-${{ matrix.postgres }}-${{ matrix.variant }}-results
+          path: results/
